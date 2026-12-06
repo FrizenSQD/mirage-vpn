@@ -75,7 +75,10 @@ func NewTLSMimicClient(
 	helloID := ParseUTLSFingerprint(fingerprint)
 	c := NewSub16KHTTPClient(serverAddr, sni, pub, circular)
 	c.CarrierTag = carrierTagTLS
-	c.SplitPoints = []int{5, 24}
+	// IMPORTANT: Never split ClientHello at byte 5 in Go userspace when Zapret 2.0 may run below us,
+	// because nfqws2 IsTLSHello requires >=6 bytes in the first TCP segment and midsld needs the full SNI!
+	// Splitting is left cleanly to nfqws2/winws2 (one splitter only, zero conflict).
+	c.SplitPoints = nil
 
 	c.CustomDial = func(ctx context.Context, addr string) (net.Conn, error) {
 		d := &net.Dialer{Timeout: 5 * time.Second}
@@ -83,15 +86,18 @@ func NewTLSMimicClient(
 		if err != nil {
 			return nil, err
 		}
-		wrapped := &firstWriteSplitConn{
-			Conn:        rawConn,
-			splitPoints: c.SplitPoints,
+		var baseConn net.Conn = rawConn
+		if len(c.SplitPoints) > 0 {
+			baseConn = &firstWriteSplitConn{
+				Conn:        rawConn,
+				splitPoints: c.SplitPoints,
+			}
 		}
 		uCfg := &utls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: insecureSkipVerify,
 		}
-		uConn := utls.UClient(wrapped, uCfg, helloID)
+		uConn := utls.UClient(baseConn, uCfg, helloID)
 		if err := uConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
 			return nil, fmt.Errorf("utls(%s) handshake: %w", helloID.Str(), err)

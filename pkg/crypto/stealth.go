@@ -20,6 +20,9 @@ const (
 	stealthBucketSec = 30
 	replayCacheTTL   = 120 * time.Second
 	replayCacheLimit = 65536
+
+	// UDPRouteSize = 12B CSPRNG salt + 16B masked SessionID (unlinkable across packets).
+	UDPRouteSize = 12 + SessionIDSize
 )
 
 var ErrInvalidPSK = errors.New("mirage/crypto: PSK must be at least 16 bytes")
@@ -50,7 +53,6 @@ func (rc *ReplayCache) CheckAndAdd(nonce [stealthNonceSize]byte, now time.Time) 
 			}
 		}
 		if len(rc.entries) >= replayCacheLimit {
-			// Hard bound against memory exhaustion under flood probing.
 			rc.entries = make(map[[stealthNonceSize]byte]time.Time, 1024)
 		}
 		rc.lastGC = now
@@ -65,7 +67,7 @@ func (rc *ReplayCache) CheckAndAdd(nonce [stealthNonceSize]byte, now time.Time) 
 
 func computeStealthTag(psk []byte, carrierTag string, bucket uint64, nonce []byte) [stealthTagSize]byte {
 	mac := hmac.New(func() hash.Hash { return sha3.New256() }, psk)
-	mac.Write([]byte("mirage-v1-knock|"))
+	mac.Write([]byte("mirage-v2-knock|"))
 	mac.Write([]byte(carrierTag))
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], bucket)
@@ -121,4 +123,41 @@ func VerifyStealthToken(psk []byte, carrierTag string, token []byte, now time.Ti
 		}
 	}
 	return true
+}
+
+// MaskUDPSessionRoute produces a randomized per-packet routing tag (12B salt || masked 16B SessionID)
+// so two UDP datagrams belonging to the same session share zero cleartext bytes on the wire.
+func MaskUDPSessionRoute(psk []byte, sid [SessionIDSize]byte) ([UDPRouteSize]byte, error) {
+	var out [UDPRouteSize]byte
+	if _, err := rand.Read(out[:12]); err != nil {
+		return out, err
+	}
+	shake := sha3.NewSHAKE256()
+	shake.Write([]byte("mirage-v2-udp-sid|"))
+	shake.Write(psk)
+	shake.Write(out[:12])
+	var mask [SessionIDSize]byte
+	_, _ = shake.Read(mask[:])
+	for i := 0; i < SessionIDSize; i++ {
+		out[12+i] = sid[i] ^ mask[i]
+	}
+	return out, nil
+}
+
+// UnmaskUDPSessionRoute recovers SessionID from a randomized per-packet UDP routing tag.
+func UnmaskUDPSessionRoute(psk []byte, route []byte) ([SessionIDSize]byte, error) {
+	var sid [SessionIDSize]byte
+	if len(route) < UDPRouteSize {
+		return sid, ErrShortPacket
+	}
+	shake := sha3.NewSHAKE256()
+	shake.Write([]byte("mirage-v2-udp-sid|"))
+	shake.Write(psk)
+	shake.Write(route[:12])
+	var mask [SessionIDSize]byte
+	_, _ = shake.Read(mask[:])
+	for i := 0; i < SessionIDSize; i++ {
+		sid[i] = route[12+i] ^ mask[i]
+	}
+	return sid, nil
 }

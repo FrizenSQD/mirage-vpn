@@ -73,6 +73,7 @@ type Session struct {
 
 	// Outbound queue & reliability tracker.
 	sendCh    chan queuedPacket
+	wakeupCh  chan struct{} // Event-driven wakeup for idle carriers (eliminates constant polling!)
 	inflightM sync.Mutex
 	nextMsgID uint64
 	inflight  map[uint64]*inFlightPacket // msgID -> inFlightPacket
@@ -81,7 +82,9 @@ type Session struct {
 	// Optional callbacks.
 	OnDatagram     func(target string, payload []byte)
 	OnPolicyUpdate func(p shaper.MorphPolicy)
+	OnSessionClose func()
 
+	lastActivity  atomic.Int64 // UnixNano for server-side TTL garbage collection
 	packetCounter atomic.Int64
 	packetsSent   atomic.Uint64
 	packetsRecv   atomic.Uint64
@@ -113,12 +116,64 @@ func NewSession(id [mcrypto.SessionIDSize]byte, keys *mcrypto.SessionKeys, isCli
 		nextStreamID: startID,
 		acceptCh:     make(chan *Stream, 64),
 		sendCh:       make(chan queuedPacket, sendQueueCapacity),
+		wakeupCh:     make(chan struct{}, 1),
 		inflight:     make(map[uint64]*inFlightPacket),
 		seqToMsg:     make(map[uint64]uint64),
 		closedCh:     make(chan struct{}),
 	}
+	s.Touch()
 	go s.retransmitLoop()
 	return s, nil
+}
+
+// Touch updates the session's last activity timestamp for server-side idle eviction.
+func (s *Session) Touch() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+// LastActivity returns when this session last sent or received traffic.
+func (s *Session) LastActivity() time.Time {
+	return time.Unix(0, s.lastActivity.Load())
+}
+
+// HasActiveStreams reports whether any multiplexed stream is currently open.
+func (s *Session) HasActiveStreams() bool {
+	s.streamMu.Lock()
+	n := len(s.streams)
+	s.streamMu.Unlock()
+	return n > 0
+}
+
+func (s *Session) notifyActivity() {
+	select {
+	case s.wakeupCh <- struct{}{}:
+	default:
+	}
+}
+
+// WaitActivity blocks until outbound data/stream activity arrives, maxWait elapses, or ctx/session closes.
+// Returns true if woken by real activity, false on idle timeout.
+func (s *Session) WaitActivity(ctx context.Context, maxWait time.Duration) bool {
+	if s.HasPendingOutbound() || s.HasActiveStreams() {
+		return true
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-s.wakeupCh:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-s.closedCh:
+		return false
+	}
+}
+
+// SendSessionClose notifies the peer that this session is terminating so server memory is freed immediately.
+func (s *Session) SendSessionClose() error {
+	return s.enqueueFrames(false, Frame{Type: FrameSessionClose})
 }
 
 func (s *Session) Policy() shaper.MorphPolicy {
@@ -249,9 +304,11 @@ func (s *Session) enqueueFrames(requiresAck bool, frames ...Frame) error {
 
 	s.packetsSent.Add(1)
 	s.bytesSent.Add(uint64(len(wire)))
+	s.Touch()
 
 	select {
 	case s.sendCh <- queuedPacket{seq: seq, wire: wire, requiresAck: requiresAck}:
+		s.notifyActivity()
 		return nil
 	case <-s.closedCh:
 		return ErrSessionClosed
@@ -399,6 +456,7 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 
 	s.packetsRecv.Add(1)
 	s.bytesRecv.Add(uint64(len(wire)))
+	s.Touch()
 
 	frames, err := UnmarshalFrames(plain)
 	if err != nil {
@@ -490,6 +548,12 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 			if st != nil {
 				st.deliverEOF(f.SeqOrOffset)
 			}
+
+		case FrameSessionClose:
+			if s.OnSessionClose != nil {
+				go s.OnSessionClose()
+			}
+			_ = s.Close()
 		}
 	}
 	return nil
@@ -504,6 +568,16 @@ func (s *Session) getOrCreateStream(id uint32, target string, remoteInitiated bo
 	st := newStream(s, id, target, remoteInitiated)
 	s.streams[id] = st
 	return st
+}
+
+// SendStreamOpenError rejects an incoming stream (e.g. blocked by SSRF policy) with an explicit error frame.
+func (s *Session) SendStreamOpenError(streamID uint32, reason string) error {
+	s.removeStream(streamID)
+	return s.enqueueFrames(true, Frame{
+		Type:     FrameStreamOpenErr,
+		StreamID: streamID,
+		Payload:  []byte(reason),
+	})
 }
 
 // OpenStream opens a multiplexed reliable stream inside the SCL session to targetAddr ("host:port").

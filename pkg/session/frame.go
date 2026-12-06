@@ -21,6 +21,7 @@ const (
 	FrameRekey         FrameType = 0x0A
 	FramePing          FrameType = 0x0B
 	FramePong          FrameType = 0x0C
+	FrameSessionClose  FrameType = 0x0D
 )
 
 const frameHeaderSize = 1 + 4 + 8 + 2 // Type(1) + StreamID(4) + SeqOrOffset(8) + Len(2) = 15B

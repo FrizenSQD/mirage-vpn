@@ -2,23 +2,26 @@ package crypto
 
 import (
 	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"sync"
 )
 
 const (
-	// WireHeaderSize = SessionID(16) + Epoch(2) + Seq(8) + Flags(1).
-	WireHeaderSize = SessionIDSize + 2 + 8 + 1
+	headerSaltSize  = 12
+	plainHeaderSize = 2 + 8 + 1 // Epoch(2) + Seq(8) + Flags(1) = 11B (SessionID is IMPLICIT in AAD, NEVER on wire!)
+	// WireHeaderSize = HeaderSalt(12) + MaskedHeader(11) = 23B; completely random-looking per packet!
+	WireHeaderSize = headerSaltSize + plainHeaderSize
 	// WireOverhead = WireHeaderSize + AES-GCM tag(16).
 	WireOverhead = WireHeaderSize + 16
 )
 
 var (
 	ErrReplayDetected = errors.New("mirage/crypto: replay packet detected")
-	ErrUnknownEpoch   = errors.New("mirage/crypto: unknown key epoch")
+	ErrUnknownEpoch   = errors.New("mirage/crypto: unknown key epoch or auth failed")
 	ErrShortPacket    = errors.New("mirage/crypto: packet shorter than wire overhead")
-	ErrSessionMismatch = errors.New("mirage/crypto: session ID mismatch")
 )
 
 // SlidingWindow implements a 512-bit anti-replay bitmap tolerating heavy out-of-order multi-carrier delivery.
@@ -83,12 +86,15 @@ type epochCipher struct {
 	recvGCM   cipher.AEAD
 	sendIV    [ivBaseSize]byte
 	recvIV    [ivBaseSize]byte
+	headerKey []byte
 	sendSeq   uint64
 	recvWin   SlidingWindow
 	keys      *SessionKeys
 }
 
-// CipherState manages AEAD sealing/opening, epoch ratcheting and anti-replay for one logical session.
+// CipherState manages AEAD sealing/opening, QUIC-style Header Protection, epoch ratcheting, and anti-replay.
+// Critically: SessionID is NEVER placed in cleartext in the wire packet (only bound into AEAD AAD),
+// and Epoch/Seq/Flags are XOR-masked with a fresh 12B per-packet CSPRNG salt + HeaderKey.
 type CipherState struct {
 	mu        sync.Mutex
 	sessionID [SessionIDSize]byte
@@ -107,8 +113,9 @@ func newEpochCipher(keys *SessionKeys, isClient bool) (*epochCipher, error) {
 		return nil, err
 	}
 	ec := &epochCipher{
-		epoch: keys.Epoch,
-		keys:  keys,
+		epoch:     keys.Epoch,
+		headerKey: append([]byte(nil), keys.HeaderKey...),
+		keys:      keys,
 	}
 	if isClient {
 		ec.sendGCM = c2sGCM
@@ -145,6 +152,24 @@ func buildNonce(ivBase [ivBaseSize]byte, epoch uint16, seq uint64) [aeadNonceSiz
 	return nonce
 }
 
+func headerProtectionMask(headerKey []byte, salt []byte) [plainHeaderSize]byte {
+	shake := sha3.NewSHAKE256()
+	shake.Write([]byte("mirage-v2-hp|"))
+	shake.Write(headerKey)
+	shake.Write(salt)
+	var mask [plainHeaderSize]byte
+	_, _ = shake.Read(mask[:])
+	return mask
+}
+
+func buildAAD(sid [SessionIDSize]byte, salt []byte, plainHdr []byte) [SessionIDSize + headerSaltSize + plainHeaderSize]byte {
+	var aad [SessionIDSize + headerSaltSize + plainHeaderSize]byte
+	copy(aad[0:SessionIDSize], sid[:])
+	copy(aad[SessionIDSize:SessionIDSize+headerSaltSize], salt)
+	copy(aad[SessionIDSize+headerSaltSize:], plainHdr)
+	return aad
+}
+
 // EntropyKey returns the current epoch key used by the controlled-entropy codec.
 func (cs *CipherState) EntropyKey() []byte {
 	cs.mu.Lock()
@@ -176,7 +201,8 @@ func (cs *CipherState) Ratchet() (uint16, error) {
 	return nextEC.epoch, nil
 }
 
-// SealPacket encrypts and authenticates an SCL payload into a wire packet.
+// SealPacket encrypts an SCL payload with AES-256-GCM and applies per-packet Header Protection.
+// Output bytes have zero static/correlatable prefix (SessionID is bound implicitly in AAD, never written to wire).
 func (cs *CipherState) SealPacket(flags byte, plaintext []byte) ([]byte, uint64, error) {
 	cs.mu.Lock()
 	ec := cs.current
@@ -185,87 +211,103 @@ func (cs *CipherState) SealPacket(flags byte, plaintext []byte) ([]byte, uint64,
 	epoch := ec.epoch
 	gcm := ec.sendGCM
 	ivBase := ec.sendIV
+	hpKey := ec.headerKey
 	sid := cs.sessionID
 	cs.mu.Unlock()
 
-	out := make([]byte, WireHeaderSize, WireHeaderSize+len(plaintext)+16)
-	copy(out[0:SessionIDSize], sid[:])
-	binary.BigEndian.PutUint16(out[SessionIDSize:SessionIDSize+2], epoch)
-	binary.BigEndian.PutUint64(out[SessionIDSize+2:SessionIDSize+10], seq)
-	out[SessionIDSize+10] = flags
+	var salt [headerSaltSize]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return nil, 0, err
+	}
 
+	var plainHdr [plainHeaderSize]byte
+	binary.BigEndian.PutUint16(plainHdr[0:2], epoch)
+	binary.BigEndian.PutUint64(plainHdr[2:10], seq)
+	plainHdr[10] = flags
+
+	mask := headerProtectionMask(hpKey, salt[:])
+	out := make([]byte, WireHeaderSize, WireHeaderSize+len(plaintext)+16)
+	copy(out[0:headerSaltSize], salt[:])
+	for i := 0; i < plainHeaderSize; i++ {
+		out[headerSaltSize+i] = plainHdr[i] ^ mask[i]
+	}
+
+	aad := buildAAD(sid, salt[:], plainHdr[:])
 	nonce := buildNonce(ivBase, epoch, seq)
-	out = gcm.Seal(out, nonce[:], plaintext, out[:WireHeaderSize])
+	out = gcm.Seal(out, nonce[:], plaintext, aad[:])
 	return out, seq, nil
 }
 
-// PeekSessionID extracts the 16-byte SessionID from a raw wire packet without mutating state.
-func PeekSessionID(packet []byte) ([SessionIDSize]byte, error) {
-	var sid [SessionIDSize]byte
-	if len(packet) < WireOverhead {
-		return sid, ErrShortPacket
+func (cs *CipherState) tryOpenWithEpoch(ec *epochCipher, salt, maskedHdr, ct []byte) (plain []byte, seq uint64, epoch uint16, flags byte, err error) {
+	mask := headerProtectionMask(ec.headerKey, salt)
+	var plainHdr [plainHeaderSize]byte
+	for i := 0; i < plainHeaderSize; i++ {
+		plainHdr[i] = maskedHdr[i] ^ mask[i]
 	}
-	copy(sid[:], packet[:SessionIDSize])
-	return sid, nil
+	epoch = binary.BigEndian.Uint16(plainHdr[0:2])
+	if epoch != ec.epoch {
+		return nil, 0, 0, 0, ErrUnknownEpoch
+	}
+	seq = binary.BigEndian.Uint64(plainHdr[2:10])
+	flags = plainHdr[10]
+	aad := buildAAD(cs.sessionID, salt, plainHdr[:])
+	nonce := buildNonce(ec.recvIV, epoch, seq)
+	plain, err = ec.recvGCM.Open(nil, nonce[:], ct, aad[:])
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	return plain, seq, epoch, flags, nil
 }
 
-// OpenPacket verifies the AEAD tag, checks the anti-replay sliding window, and decrypts the SCL payload.
+// OpenPacket removes Header Protection, verifies AES-256-GCM (with implicit SessionID AAD), and checks anti-replay.
 func (cs *CipherState) OpenPacket(packet []byte) (plaintext []byte, seq uint64, epoch uint16, flags byte, err error) {
 	if len(packet) < WireOverhead {
 		return nil, 0, 0, 0, ErrShortPacket
 	}
-	var gotSID [SessionIDSize]byte
-	copy(gotSID[:], packet[:SessionIDSize])
-	if gotSID != cs.sessionID {
-		return nil, 0, 0, 0, ErrSessionMismatch
-	}
-	epoch = binary.BigEndian.Uint16(packet[SessionIDSize : SessionIDSize+2])
-	seq = binary.BigEndian.Uint64(packet[SessionIDSize+2 : SessionIDSize+10])
-	flags = packet[SessionIDSize+10]
-	aad := packet[:WireHeaderSize]
+	salt := packet[0:headerSaltSize]
+	maskedHdr := packet[headerSaltSize:WireHeaderSize]
 	ct := packet[WireHeaderSize:]
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
-	var ec *epochCipher
-	switch {
-	case cs.current != nil && cs.current.epoch == epoch:
-		ec = cs.current
-	case cs.previous != nil && cs.previous.epoch == epoch:
-		ec = cs.previous
-	case cs.current != nil && epoch == cs.current.epoch+1:
-		// Peer ratcheted first; advance seamlessly upon valid authentication.
-		nextKeys, rErr := cs.current.keys.NextEpoch()
-		if rErr != nil {
-			return nil, 0, 0, 0, rErr
+	// 1. Try current epoch (fast path, 99.99% of packets).
+	if cs.current != nil {
+		if plain, s, ep, fl, oErr := cs.tryOpenWithEpoch(cs.current, salt, maskedHdr, ct); oErr == nil {
+			if !cs.current.recvWin.CheckAndMark(s) {
+				return nil, s, ep, fl, ErrReplayDetected
+			}
+			return plain, s, ep, fl, nil
 		}
-		nextEC, rErr := newEpochCipher(nextKeys, cs.isClient)
-		if rErr != nil {
-			return nil, 0, 0, 0, rErr
-		}
-		nonce := buildNonce(nextEC.recvIV, epoch, seq)
-		plain, openErr := nextEC.recvGCM.Open(nil, nonce[:], ct, aad)
-		if openErr != nil {
-			return nil, 0, 0, 0, openErr
-		}
-		if !nextEC.recvWin.CheckAndMark(seq) {
-			return nil, 0, 0, 0, ErrReplayDetected
-		}
-		cs.previous = cs.current
-		cs.current = nextEC
-		return plain, seq, epoch, flags, nil
-	default:
-		return nil, 0, 0, 0, ErrUnknownEpoch
 	}
 
-	nonce := buildNonce(ec.recvIV, epoch, seq)
-	plain, openErr := ec.recvGCM.Open(nil, nonce[:], ct, aad)
-	if openErr != nil {
-		return nil, 0, 0, 0, openErr
+	// 2. Try previous epoch (in-flight packets during rekey grace window).
+	if cs.previous != nil {
+		if plain, s, ep, fl, oErr := cs.tryOpenWithEpoch(cs.previous, salt, maskedHdr, ct); oErr == nil {
+			if !cs.previous.recvWin.CheckAndMark(s) {
+				return nil, s, ep, fl, ErrReplayDetected
+			}
+			return plain, s, ep, fl, nil
+		}
 	}
-	if !ec.recvWin.CheckAndMark(seq) {
-		return nil, 0, 0, 0, ErrReplayDetected
+
+	// 3. Try next epoch (peer ratcheted first; advance seamlessly only upon valid GCM verification).
+	if cs.current != nil {
+		nextKeys, rErr := cs.current.keys.NextEpoch()
+		if rErr == nil {
+			nextEC, nErr := newEpochCipher(nextKeys, cs.isClient)
+			if nErr == nil {
+				if plain, s, ep, fl, oErr := cs.tryOpenWithEpoch(nextEC, salt, maskedHdr, ct); oErr == nil {
+					if !nextEC.recvWin.CheckAndMark(s) {
+						return nil, s, ep, fl, ErrReplayDetected
+					}
+					cs.previous = cs.current
+					cs.current = nextEC
+					return plain, s, ep, fl, nil
+				}
+			}
+		}
 	}
-	return plain, seq, epoch, flags, nil
+
+	return nil, 0, 0, 0, ErrUnknownEpoch
 }

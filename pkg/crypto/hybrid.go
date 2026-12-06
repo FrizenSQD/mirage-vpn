@@ -15,12 +15,12 @@ import (
 )
 
 const (
-	SessionIDSize     = 16
-	x25519KeySize     = 32
-	aeadKeySize       = 32
-	aeadNonceSize     = 12
-	ivBaseSize        = 4
-	handshakeInitMin  = x25519KeySize + mlkem.CiphertextSize768 + aeadNonceSize + 2 + 16
+	SessionIDSize      = 16
+	x25519KeySize      = 32
+	aeadKeySize        = 32
+	aeadNonceSize      = 12
+	ivBaseSize         = 4
+	handshakeInitMin   = x25519KeySize + mlkem.CiphertextSize768 + aeadNonceSize + 2 + 16
 	handshakeAcceptMin = x25519KeySize + aeadNonceSize + 16
 )
 
@@ -141,20 +141,22 @@ func ParsePublicBundle(pskB64, xPubB64, pqPubB64 string) (*PublicBundle, error) 
 	return &PublicBundle{PSK: psk, X25519Pub: xPub, MLKEMPub: pqPub}, nil
 }
 
-// SessionKeys holds bidirectional AEAD keys, IV bases, entropy codec key and ratchet secret for an epoch.
+// SessionKeys holds bidirectional AEAD keys, IV bases, QUIC-style Header Protection key,
+// randomized entropy codec key, and ratchet secret for a cryptographic epoch.
 type SessionKeys struct {
 	Epoch      uint16
 	C2SKey     []byte // 32B AES-256-GCM
 	S2CKey     []byte // 32B AES-256-GCM
 	C2SIVBase  [ivBaseSize]byte
 	S2CIVBase  [ivBaseSize]byte
-	EntropyKey []byte // 32B key for keyed controlled-entropy codec
+	HeaderKey  []byte // 32B key for per-packet Header Protection (eliminates cleartext headers)
+	EntropyKey []byte // 32B key for randomized controlled-entropy codec
 	RatchetKey []byte // 32B secret for forward-secret rekeying
 }
 
 func deriveEpochKeys(epoch uint16, master []byte, salt []byte) (*SessionKeys, error) {
-	info := fmt.Sprintf("mirage-v1-epoch-%d", epoch)
-	material, err := hkdf.Key(sha3.New256, master, salt, info, 32+32+4+4+32+32)
+	info := fmt.Sprintf("mirage-v2-epoch-%d", epoch)
+	material, err := hkdf.Key(sha3.New256, master, salt, info, 32+32+4+4+32+32+32)
 	if err != nil {
 		return nil, err
 	}
@@ -162,8 +164,9 @@ func deriveEpochKeys(epoch uint16, master []byte, salt []byte) (*SessionKeys, er
 		Epoch:      epoch,
 		C2SKey:     append([]byte(nil), material[0:32]...),
 		S2CKey:     append([]byte(nil), material[32:64]...),
-		EntropyKey: append([]byte(nil), material[72:104]...),
-		RatchetKey: append([]byte(nil), material[104:136]...),
+		HeaderKey:  append([]byte(nil), material[72:104]...),
+		EntropyKey: append([]byte(nil), material[104:136]...),
+		RatchetKey: append([]byte(nil), material[136:168]...),
 	}
 	copy(sk.C2SIVBase[:], material[64:68])
 	copy(sk.S2CIVBase[:], material[68:72])
@@ -173,7 +176,7 @@ func deriveEpochKeys(epoch uint16, master []byte, salt []byte) (*SessionKeys, er
 // NextEpoch performs one-way key ratcheting for Perfect Forward Secrecy.
 func (sk *SessionKeys) NextEpoch() (*SessionKeys, error) {
 	nextEpoch := sk.Epoch + 1
-	salt := sha3.Sum256(append([]byte("mirage-v1-ratchet|"), sk.RatchetKey...))
+	salt := sha3.Sum256(append([]byte("mirage-v2-ratchet|"), sk.RatchetKey...))
 	return deriveEpochKeys(nextEpoch, sk.RatchetKey, salt[:])
 }
 
@@ -227,7 +230,7 @@ func ClientStartHandshake(pub *PublicBundle, sessionID [SessionIDSize]byte, clie
 	aad = append(aad, cePubBytes...)
 	aad = append(aad, ctPQ...)
 
-	initKey, err := hkdf.Key(sha3.New256, ikm, []byte("mirage-v1-init"), string(aad), aeadKeySize)
+	initKey, err := hkdf.Key(sha3.New256, ikm, []byte("mirage-v2-init"), string(aad), aeadKeySize)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -310,7 +313,7 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 	aad = append(aad, cePubBytes...)
 	aad = append(aad, ctPQ...)
 
-	initKey, err := hkdf.Key(sha3.New256, ikm, []byte("mirage-v1-init"), string(aad), aeadKeySize)
+	initKey, err := hkdf.Key(sha3.New256, ikm, []byte("mirage-v2-init"), string(aad), aeadKeySize)
 	if err != nil {
 		return nil, nil, sid, nil, err
 	}
@@ -325,7 +328,6 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 	copy(sid[:], plain[:SessionIDSize])
 	clientMeta := append([]byte(nil), plain[SessionIDSize:]...)
 
-	// Ephemeral server key for forward secrecy (DH2).
 	sePriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, sid, nil, err
@@ -347,7 +349,7 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 	masterIKM = append(masterIKM, ssPQ...)
 	masterIKM = append(masterIKM, id.PSK...)
 
-	master, err := hkdf.Key(sha3.New256, masterIKM, transcript, "mirage-v1-master", 32)
+	master, err := hkdf.Key(sha3.New256, masterIKM, transcript, "mirage-v2-master", 32)
 	if err != nil {
 		return nil, nil, sid, nil, err
 	}
@@ -356,7 +358,7 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 		return nil, nil, sid, nil, err
 	}
 
-	acceptKey, err := hkdf.Key(sha3.New256, master, transcript, "mirage-v1-accept", aeadKeySize)
+	acceptKey, err := hkdf.Key(sha3.New256, master, transcript, "mirage-v2-accept", aeadKeySize)
 	if err != nil {
 		return nil, nil, sid, nil, err
 	}
@@ -407,7 +409,7 @@ func ClientFinishHandshake(state *ClientHandshakeState, acceptWire []byte) (*Ses
 	masterIKM = append(masterIKM, state.ssPQ...)
 	masterIKM = append(masterIKM, state.psk...)
 
-	master, err := hkdf.Key(sha3.New256, masterIKM, transcript, "mirage-v1-master", 32)
+	master, err := hkdf.Key(sha3.New256, masterIKM, transcript, "mirage-v2-master", 32)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -416,7 +418,7 @@ func ClientFinishHandshake(state *ClientHandshakeState, acceptWire []byte) (*Ses
 		return nil, nil, err
 	}
 
-	acceptKey, err := hkdf.Key(sha3.New256, master, transcript, "mirage-v1-accept", aeadKeySize)
+	acceptKey, err := hkdf.Key(sha3.New256, master, transcript, "mirage-v2-accept", aeadKeySize)
 	if err != nil {
 		return nil, nil, err
 	}

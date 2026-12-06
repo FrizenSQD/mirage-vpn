@@ -1,0 +1,17 @@
+{
+  "identity": {
+    "psk": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
+    "x25519_priv": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
+    "mlkem_seed": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
+    "x25519_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
+    "mlkem_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT"
+  },
+  "http_listen": "0.0.0.0:8080",
+  "tls_listen": "0.0.0.0:443",
+  "udp_listen": "0.0.0.0:443",
+  "decoy_addr": "",
+  "sni_host": "cdn.edge-metrics.net",
+  "tls_cert_file": "",
+  "tls_key_file": "",
+  "policy_preset": "default"
+}

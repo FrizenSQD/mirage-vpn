@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// ASNReport is a strictly anonymous strategy outcome report sent by clients via FrameASNReport.
-// Privacy guarantee: contains ONLY provider ASN + strategy metrics — NEVER client IP, UserID, or browsing history!
+// ASNReport carries provider ASN strategy metrics sent by clients via FrameASNReport.
+// Privacy note: the server inherently observes the client's transport IP on connect,
+// but ASNOracle stores ONLY per-ASN aggregate votes keyed by an opaque reporter ID (never IPs or browsing history).
 type ASNReport struct {
 	ASN               uint32 `json:"asn"`
 	StrategyName      string `json:"strategy_name"`
@@ -29,46 +30,48 @@ func UnmarshalASNReport(data []byte) (ASNReport, error) {
 	return r, err
 }
 
-type stratStats struct {
-	CarrierMode  string
-	EWMAWinRate  float64
-	EWMARTTMs    float64
-	EWMAUpLimit  float64
-	EWMADownLim  float64
-	Samples      int
-	LastUpdated  time.Time
+type voterRecord struct {
+	report    ASNReport
+	updatedAt time.Time
 }
 
-// Recommendation is the collective best strategy computed for a provider ASN ("Collective blockcheck2").
+// Recommendation is the quorum-validated collective strategy for a provider ASN.
 type Recommendation struct {
-	ASN                 uint32  `json:"asn"`
-	StrategyName        string  `json:"strategy_name"`
-	CarrierMode         string  `json:"carrier_mode"`
-	EstimatedDownLimit  int     `json:"estimated_down_limit"`
-	EstimatedUpLimit    int     `json:"estimated_up_limit"`
-	ConfidenceScore     float64 `json:"confidence_score"`
-	SampleCount         int     `json:"sample_count"`
+	ASN                uint32  `json:"asn"`
+	StrategyName       string  `json:"strategy_name"`
+	CarrierMode        string  `json:"carrier_mode"`
+	EstimatedDownLimit int     `json:"estimated_down_limit"`
+	EstimatedUpLimit   int     `json:"estimated_up_limit"`
+	WinRate            float64 `json:"win_rate"`
+	DistinctReporters  int     `json:"distinct_reporters"`
 }
 
-// ASNOracle aggregates anonymous per-ASN telemetry across clients so that once ONE user on an ISP
-// discovers a working strategy and threshold, all other users on that ASN immediately receive it
-// via FrameMorphUpdate without running manual blockcheck2.
+// ASNOracle aggregates per-ASN strategy outcomes with anti-poisoning protection:
+//   - Strict 1-vote-per-reporter cap per (ASN, strategy) within VoteTTL (a single malicious user flooding
+//     100 bogus reports merely overwrites their own single vote and cannot outvote honest users!).
+//   - Quorum requirement (MinDistinctReporters, default 2) before publishing a recommendation to new clients.
 type ASNOracle struct {
-	mu    sync.RWMutex
-	byASN map[uint32]map[string]*stratStats // asn -> strategyName -> stats
-	alpha float64                           // EWMA smoothing factor (0.25 adapts quickly to new ISP blocks)
+	mu                   sync.RWMutex
+	byASN                map[uint32]map[string]map[string]voterRecord // asn -> strategy -> reporterID -> latest vote
+	MinDistinctReporters int
+	VoteTTL              time.Duration
 }
 
-func NewASNOracle() *ASNOracle {
+func NewASNOracle(minDistinctReporters int) *ASNOracle {
+	if minDistinctReporters <= 0 {
+		minDistinctReporters = 2
+	}
 	return &ASNOracle{
-		byASN: make(map[uint32]map[string]*stratStats),
-		alpha: 0.25,
+		byASN:                make(map[uint32]map[string]map[string]voterRecord),
+		MinDistinctReporters: minDistinctReporters,
+		VoteTTL:              30 * time.Minute,
 	}
 }
 
-// Ingest updates aggregate EWMA statistics for (report.ASN, report.StrategyName).
-func (o *ASNOracle) Ingest(rep ASNReport) {
-	if rep.ASN == 0 || rep.StrategyName == "" {
+// Ingest records or updates the single active vote for (reporterID, report.ASN, report.StrategyName).
+// reporterID MUST be assigned server-side (e.g. authenticated UserID or SessionID), never trusted from client payload.
+func (o *ASNOracle) Ingest(reporterID string, rep ASNReport) {
+	if rep.ASN == 0 || rep.StrategyName == "" || reporterID == "" {
 		return
 	}
 	o.mu.Lock()
@@ -76,54 +79,22 @@ func (o *ASNOracle) Ingest(rep ASNReport) {
 
 	perASN, ok := o.byASN[rep.ASN]
 	if !ok {
-		perASN = make(map[string]*stratStats)
+		perASN = make(map[string]map[string]voterRecord)
 		o.byASN[rep.ASN] = perASN
 	}
-	st, exists := perASN[rep.StrategyName]
-	win := 0.0
-	if rep.Success {
-		win = 1.0
+	voters, ok := perASN[rep.StrategyName]
+	if !ok {
+		voters = make(map[string]voterRecord)
+		perASN[rep.StrategyName] = voters
 	}
-	if !exists {
-		perASN[rep.StrategyName] = &stratStats{
-			CarrierMode: rep.CarrierMode,
-			EWMAWinRate: win,
-			EWMARTTMs:   float64(rep.RTTMs),
-			EWMADownLim: float64(rep.MeasuredDownLimit),
-			EWMAUpLimit: float64(rep.MeasuredUpLimit),
-			Samples:     1,
-			LastUpdated: time.Now(),
-		}
-		return
+	// Anti-poisoning: overwrite this reporter's single vote instead of accumulating unbounded weight!
+	voters[reporterID] = voterRecord{
+		report:    rep,
+		updatedAt: time.Now(),
 	}
-
-	a := o.alpha
-	st.EWMAWinRate = a*win + (1-a)*st.EWMAWinRate
-	if rep.RTTMs > 0 {
-		st.EWMARTTMs = a*float64(rep.RTTMs) + (1-a)*st.EWMARTTMs
-	}
-	if rep.MeasuredDownLimit > 0 {
-		if st.EWMADownLim == 0 {
-			st.EWMADownLim = float64(rep.MeasuredDownLimit)
-		} else {
-			st.EWMADownLim = a*float64(rep.MeasuredDownLimit) + (1-a)*st.EWMADownLim
-		}
-	}
-	if rep.MeasuredUpLimit > 0 {
-		if st.EWMAUpLimit == 0 {
-			st.EWMAUpLimit = float64(rep.MeasuredUpLimit)
-		} else {
-			st.EWMAUpLimit = a*float64(rep.MeasuredUpLimit) + (1-a)*st.EWMAUpLimit
-		}
-	}
-	if rep.CarrierMode != "" {
-		st.CarrierMode = rep.CarrierMode
-	}
-	st.Samples++
-	st.LastUpdated = time.Now()
 }
 
-// Recommend returns the highest-scoring working strategy for the given provider ASN.
+// Recommend returns the highest-scoring strategy for asn that satisfies MinDistinctReporters quorum.
 func (o *ASNOracle) Recommend(asn uint32) (Recommendation, bool) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -133,23 +104,63 @@ func (o *ASNOracle) Recommend(asn uint32) (Recommendation, bool) {
 		return Recommendation{}, false
 	}
 
+	now := time.Now()
 	var best Recommendation
 	bestScore := -1.0
-	for name, st := range perASN {
-		// Score balances high recent win rate, sample confidence, and low latency penalty.
-		confidence := 1.0 - math.Exp(-float64(st.Samples)/3.0)
-		rttPenalty := math.Min(st.EWMARTTMs/1000.0, 0.25)
-		score := st.EWMAWinRate*(0.7+0.3*confidence) - 0.15*rttPenalty
+
+	for name, voters := range perASN {
+		var wins, count int
+		var sumRTT, sumDown, sumUp, cntDown, cntUp float64
+		var mode string
+		for _, v := range voters {
+			if now.Sub(v.updatedAt) > o.VoteTTL {
+				continue
+			}
+			count++
+			if v.report.Success {
+				wins++
+			}
+			if v.report.RTTMs > 0 {
+				sumRTT += float64(v.report.RTTMs)
+			}
+			if v.report.MeasuredDownLimit > 0 {
+				sumDown += float64(v.report.MeasuredDownLimit)
+				cntDown++
+			}
+			if v.report.MeasuredUpLimit > 0 {
+				sumUp += float64(v.report.MeasuredUpLimit)
+				cntUp++
+			}
+			if v.report.CarrierMode != "" {
+				mode = v.report.CarrierMode
+			}
+		}
+		if count < o.MinDistinctReporters {
+			continue
+		}
+		winRate := float64(wins) / float64(count)
+		avgRTT := sumRTT / float64(count)
+		rttPenalty := math.Min(avgRTT/1000.0, 0.25)
+		score := winRate - 0.15*rttPenalty
+
 		if score > bestScore {
 			bestScore = score
+			estDown := 0
+			if cntDown > 0 {
+				estDown = int(math.Round(sumDown / cntDown))
+			}
+			estUp := 0
+			if cntUp > 0 {
+				estUp = int(math.Round(sumUp / cntUp))
+			}
 			best = Recommendation{
 				ASN:                asn,
 				StrategyName:       name,
-				CarrierMode:        st.CarrierMode,
-				EstimatedDownLimit: int(math.Round(st.EWMADownLim)),
-				EstimatedUpLimit:   int(math.Round(st.EWMAUpLimit)),
-				ConfidenceScore:    st.EWMAWinRate,
-				SampleCount:        st.Samples,
+				CarrierMode:        mode,
+				EstimatedDownLimit: estDown,
+				EstimatedUpLimit:   estUp,
+				WinRate:            winRate,
+				DistinctReporters:  count,
 			}
 		}
 	}

@@ -178,17 +178,18 @@ func GenerateUserStealthToken(groupPSK []byte, userID [UserIDSize]byte, userSecr
 	return out, nil
 }
 
-// VerifyUserStealthToken verifies a 40-byte per-user token in O(1), enforcing revocation and anti-replay.
-func VerifyUserStealthToken(
+// VerifyUserStealthTokenDetailed validates a 40-byte per-user token in O(1),
+// explicitly reporting revocation and in-path replay attacks.
+func VerifyUserStealthTokenDetailed(
 	groupPSK []byte,
 	registry *UserRegistry,
 	carrierTag string,
 	token []byte,
 	now time.Time,
 	cache *ReplayCache,
-) (uid [UserIDSize]byte, ok bool, revoked bool) {
+) (uid [UserIDSize]byte, ok bool, isReplay bool, revoked bool) {
 	if registry == nil || len(groupPSK) < 16 || len(token) != UserStealthTokenSize {
-		return uid, false, false
+		return uid, false, false, false
 	}
 	nonce := token[:stealthNonceSize]
 	var masked [UserIDSize]byte
@@ -198,10 +199,10 @@ func VerifyUserStealthToken(
 	uid = maskUserID(groupPSK, nonce, masked)
 	rec, exists := registry.Get(uid)
 	if !exists {
-		return uid, false, false
+		return uid, false, false, false
 	}
 	if rec.Revoked {
-		return uid, false, true
+		return uid, false, false, true
 	}
 
 	baseBucket := now.Unix() / stealthBucketSec
@@ -215,14 +216,27 @@ func VerifyUserStealthToken(
 		matched |= subtle.ConstantTimeCompare(gotTag, expected[:])
 	}
 	if matched != 1 {
-		return uid, false, false
+		return uid, false, false, false
 	}
 	if cache != nil {
 		var key [stealthNonceSize]byte
 		copy(key[:], nonce)
 		if !cache.CheckAndAdd(key, now) {
-			return uid, false, false
+			return uid, false, true, false
 		}
 	}
-	return uid, true, false
+	return uid, true, false, false
+}
+
+// VerifyUserStealthToken verifies a 40-byte per-user token in O(1), enforcing revocation and anti-replay.
+func VerifyUserStealthToken(
+	groupPSK []byte,
+	registry *UserRegistry,
+	carrierTag string,
+	token []byte,
+	now time.Time,
+	cache *ReplayCache,
+) (uid [UserIDSize]byte, ok bool, revoked bool) {
+	u, valid, _, rev := VerifyUserStealthTokenDetailed(groupPSK, registry, carrierTag, token, now, cache)
+	return u, valid, rev
 }

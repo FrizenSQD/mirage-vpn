@@ -94,10 +94,11 @@ func GenerateStealthToken(psk []byte, carrierTag string, now time.Time) ([Stealt
 	return out, nil
 }
 
-// VerifyStealthToken validates a knock token within a ±30s skew window and enforces anti-replay protection.
-func VerifyStealthToken(psk []byte, carrierTag string, token []byte, now time.Time, cache *ReplayCache) bool {
+// VerifyStealthTokenDetailed validates a knock token and explicitly distinguishes an in-path replay attack
+// (a valid HMAC tag with a previously seen nonce) from forged/random probes.
+func VerifyStealthTokenDetailed(psk []byte, carrierTag string, token []byte, now time.Time, cache *ReplayCache) (ok bool, isReplay bool) {
 	if len(psk) < 16 || len(token) != StealthTokenSize {
-		return false
+		return false, false
 	}
 	nonce := token[:stealthNonceSize]
 	gotTag := token[stealthNonceSize:]
@@ -113,16 +114,22 @@ func VerifyStealthToken(psk []byte, carrierTag string, token []byte, now time.Ti
 		matched |= subtle.ConstantTimeCompare(gotTag, expected[:])
 	}
 	if matched != 1 {
-		return false
+		return false, false
 	}
 	if cache != nil {
 		var key [stealthNonceSize]byte
 		copy(key[:], nonce)
 		if !cache.CheckAndAdd(key, now) {
-			return false
+			return false, true
 		}
 	}
-	return true
+	return true, false
+}
+
+// VerifyStealthToken validates a knock token within a ±30s skew window and enforces anti-replay protection.
+func VerifyStealthToken(psk []byte, carrierTag string, token []byte, now time.Time, cache *ReplayCache) bool {
+	ok, _ := VerifyStealthTokenDetailed(psk, carrierTag, token, now, cache)
+	return ok
 }
 
 // MaskUDPSessionRoute produces a randomized per-packet routing tag (12B salt || masked 16B SessionID)

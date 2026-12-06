@@ -15,8 +15,14 @@
   "tls_insecure": false,
   "use_zapret2": true,
   "evade_16kb": false,
+  "auto_probe_threshold": true,
+  "h2_max_bytes_per_conn": 12500,
+  "client_asn": 0,
+  "allow_auto_migrate": false,
   "workers": 4,
   "psk": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
   "x25519_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
-  "mlkem_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT"
+  "mlkem_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
+  "user_id_hex": "",
+  "user_secret": ""
 }

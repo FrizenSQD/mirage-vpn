@@ -176,17 +176,23 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 		s.PacketsHandled.Add(1)
 		switch pktType {
 		case udpTypeHandshake:
-			if len(payload) < mcrypto.StealthTokenSize+1 {
+			if len(payload) < 2 {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			tok := payload[:mcrypto.StealthTokenSize]
-			if !mcrypto.VerifyStealthToken(s.Store.Identity.PSK, carrierTagUDP, tok, time.Now(), s.Store.ReplayCache) {
+			tokLen := int(payload[0])
+			if (tokLen != mcrypto.StealthTokenSize && tokLen != mcrypto.UserStealthTokenSize) || len(payload) < 1+tokLen+1 {
+				s.SilentDropsCount.Add(1)
+				continue
+			}
+			tok := payload[1 : 1+tokLen]
+			auth := s.Store.VerifyStealthAccess(carrierTagUDP, tok, time.Now())
+			if !auth.Allowed {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
 			polBytes, _ := s.Store.DefaultPolicy.Marshal()
-			acceptWire, keys, sid, _, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, payload[mcrypto.StealthTokenSize:], polBytes)
+			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, payload[1+tokLen:], polBytes)
 			if hsErr != nil {
 				s.SilentDropsCount.Add(1)
 				continue
@@ -195,7 +201,7 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 			if sErr != nil {
 				continue
 			}
-			s.Store.Put(sess)
+			s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
 			s.peerMu.Lock()
 			s.peers[sid] = remote
 			s.peerMu.Unlock()
@@ -289,12 +295,15 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	tok, err := mcrypto.GenerateStealthToken(c.Pub.PSK, carrierTagUDP, time.Now())
+	tok, err := c.Pub.GenerateKnockToken(carrierTagUDP, time.Now())
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	hsPayload := append(tok[:], initWire...)
+	hsPayload := make([]byte, 0, 1+len(tok)+len(initWire))
+	hsPayload = append(hsPayload, byte(len(tok)))
+	hsPayload = append(hsPayload, tok...)
+	hsPayload = append(hsPayload, initWire...)
 	wireInit := wrapUDPPacket(c.Pub.PSK, udpTypeHandshake, hsPayload)
 	if _, err := conn.Write(wireInit); err != nil {
 		_ = conn.Close()

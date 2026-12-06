@@ -10,8 +10,10 @@ import (
 	"crypto/sha3"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 )
 
 const (
@@ -36,11 +38,31 @@ type ServerIdentity struct {
 	MLKEMPriv  *mlkem.DecapsulationKey768
 }
 
-// PublicBundle contains the keys distributed to clients (no private material).
+// PublicBundle contains the server public keys plus optional per-user credentials for multi-user servers.
 type PublicBundle struct {
-	PSK       []byte `json:"psk"`
-	X25519Pub []byte `json:"x25519_pub"`
-	MLKEMPub  []byte `json:"mlkem_pub"`
+	PSK          []byte           `json:"psk"`
+	X25519Pub    []byte           `json:"x25519_pub"`
+	MLKEMPub     []byte           `json:"mlkem_pub"`
+	UserID       [UserIDSize]byte `json:"-"`
+	UserSecret   []byte           `json:"-"`
+	HasUserCreds bool             `json:"-"`
+}
+
+// GenerateKnockToken automatically produces a 40-byte per-user token when UserID/UserSecret are configured,
+// or a 32-byte group PSK token in single-user deployments.
+func (p *PublicBundle) GenerateKnockToken(carrierTag string, now time.Time) ([]byte, error) {
+	if p.HasUserCreds {
+		tok, err := GenerateUserStealthToken(p.PSK, p.UserID, p.UserSecret, carrierTag, now)
+		if err != nil {
+			return nil, err
+		}
+		return tok[:], nil
+	}
+	tok, err := GenerateStealthToken(p.PSK, carrierTag, now)
+	if err != nil {
+		return nil, err
+	}
+	return tok[:], nil
 }
 
 // IdentityConfig is a serializable representation of ServerIdentity.
@@ -139,6 +161,28 @@ func ParsePublicBundle(pskB64, xPubB64, pqPubB64 string) (*PublicBundle, error) 
 		return nil, fmt.Errorf("invalid mlkem_pub: %w", err)
 	}
 	return &PublicBundle{PSK: psk, X25519Pub: xPub, MLKEMPub: pqPub}, nil
+}
+
+// ParsePublicBundleWithUser parses server public keys and optional per-user revocation credentials.
+func ParsePublicBundleWithUser(pskB64, xPubB64, pqPubB64, userIDHex, userSecretB64 string) (*PublicBundle, error) {
+	pub, err := ParsePublicBundle(pskB64, xPubB64, pqPubB64)
+	if err != nil {
+		return nil, err
+	}
+	if userIDHex != "" || userSecretB64 != "" {
+		uidRaw, err := hex.DecodeString(userIDHex)
+		if err != nil || len(uidRaw) != UserIDSize {
+			return nil, errors.New("mirage/crypto: invalid user_id_hex (must be 16 hex chars)")
+		}
+		sec, err := base64.StdEncoding.DecodeString(userSecretB64)
+		if err != nil || len(sec) < 16 {
+			return nil, errors.New("mirage/crypto: invalid user_secret")
+		}
+		copy(pub.UserID[:], uidRaw)
+		pub.UserSecret = sec
+		pub.HasUserCreds = true
+	}
+	return pub, nil
 }
 
 // SessionKeys holds bidirectional AEAD keys, IV bases, QUIC-style Header Protection key,

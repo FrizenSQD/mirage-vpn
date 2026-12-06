@@ -124,7 +124,8 @@ func TestH2UTLSCarrierNegotiatesRealHTTP2AndRotatesPool(t *testing.T) {
 		true,
 		id.PublicBundle(),
 	)
-	h2Cli.MaxReuseRequests = 6 // Force XMUX pool rotation during test to verify rotation works cleanly!
+	h2Cli.MaxReuseRequests = 48
+	h2Cli.MaxBytesPerConn = 12000 // Enforce byte-based H2 rotation (defeats 16KB blackhole even under 48 requests!)
 
 	sess, proto, err := h2Cli.Handshake(ctx)
 	if err != nil {
@@ -147,16 +148,17 @@ func TestH2UTLSCarrierNegotiatesRealHTTP2AndRotatesPool(t *testing.T) {
 	if err != nil || !bytes.Equal(echoed, payload) {
 		t.Fatalf("H2 echo mismatch: err=%v got=%d want=%d", err, len(echoed), len(payload))
 	}
-	if h2Cli.PoolRotates.Load() == 0 {
-		t.Fatalf("expected XMUX-style H2 pool rotation > 0 (reqs=%d)", h2Cli.H2Requests.Load())
+	if h2Cli.PoolRotates.Load() < 3 {
+		t.Fatalf("expected byte-budget H2 pool rotations >= 3 for 128KB round-trip (maxBytes=12000), got %d (reqs=%d)",
+			h2Cli.PoolRotates.Load(), h2Cli.H2Requests.Load())
 	}
-	t.Logf("HTTP/2 (uTLS Chrome) verified: proto=%s | 64KB echoed | h2Reqs=%d | XMUX pool rotations=%d",
+	t.Logf("HTTP/2 (uTLS Chrome) verified: proto=%s | 64KB echoed | h2Reqs=%d | byte-budget pool rotations=%d",
 		proto, h2Cli.H2Requests.Load(), h2Cli.PoolRotates.Load())
 }
 
-// TestProbeSentinelBroadcastsMigrateHintOverLiveSession proves end-to-end early warning:
-// when censor probes hit SilentMirror from 3 distinct IPs, the server proactively pushes
-// FrameMigrateHint over the encrypted SCL channel to active clients BEFORE the IP is blocked!
+// TestProbeSentinelBroadcastsMigrateHintOverLiveSession proves end-to-end anti-oracle early warning:
+// unauthenticated 400/405 probes do NOT trigger migration, whereas 2 confirmed in-path replay attacks
+// proactively deliver FrameMigrateHint over the live encrypted SCL channel!
 func TestProbeSentinelBroadcastsMigrateHintOverLiveSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -199,25 +201,28 @@ func TestProbeSentinelBroadcastsMigrateHintOverLiveSession(t *testing.T) {
 	})
 	go cli.Run(ctx, sess, 2)
 
-	// Open a lightweight stream so worker 0 stays in active receive mode.
 	st, err := sess.OpenStream(ctx, "keep.local:80")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 
-	// Simulate censor scanning from 3 distinct IPs!
+	// Unauthenticated forged/garbage probes MUST NOT trigger migration (anti-oracle)!
 	now := time.Now()
 	ps.RecordProbe("198.51.100.10:1234", sentinel.ProbeGarbage, now)
 	ps.RecordProbe("198.51.100.20:1235", sentinel.ProbeForgedCookie, now.Add(time.Second))
-	ps.RecordProbe("203.0.113.30:1236", sentinel.ProbeReplayAttack, now.Add(2*time.Second))
+	ps.RecordProbe("198.51.100.30:1236", sentinel.ProbeForgedCookie, now.Add(2*time.Second))
+
+	// Only 2 confirmed in-path replay attacks trigger FrameMigrateHint!
+	ps.RecordProbe("203.0.113.30:1236", sentinel.ProbeReplayAttack, now.Add(3*time.Second))
+	ps.RecordProbe("203.0.113.31:1237", sentinel.ProbeReplayAttack, now.Add(4*time.Second))
 
 	select {
 	case got := <-hintCh:
 		if got.ThreatLevel != "imminent_block" || len(got.BackupEndpoints) != 1 || got.BackupEndpoints[0] != "backup-eu-2.example.net:443" {
 			t.Fatalf("unexpected MigrateHint: %+v", got)
 		}
-		t.Logf("Early-warning FrameMigrateHint delivered live to client: threat=%s backups=%v", got.ThreatLevel, got.BackupEndpoints)
+		t.Logf("Early-warning FrameMigrateHint delivered live to client after confirmed replays: threat=%s backups=%v", got.ThreatLevel, got.BackupEndpoints)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for proactive FrameMigrateHint delivery")
 	}

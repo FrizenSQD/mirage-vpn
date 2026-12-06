@@ -102,8 +102,19 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, err := base64.RawURLEncoding.DecodeString(gaCookie.Value)
-	if err != nil || !s.Store.VerifyStealthAccess(carrierTagH2, token, time.Now()) {
+	if err != nil {
 		s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+		return
+	}
+	auth := s.Store.VerifyStealthAccess(carrierTagH2, token, time.Now())
+	if !auth.Allowed {
+		kind := sentinel.ProbeForgedCookie
+		if auth.IsReplay {
+			kind = sentinel.ProbeReplayAttack
+		} else if auth.Revoked {
+			kind = sentinel.ProbeRevokedUser
+		}
+		s.serveDecoyHTTP(w, r, kind)
 		return
 	}
 	maskedSID, reqType, entMode, maxDownWire, err := decodeGID(gidCookie.Value)
@@ -132,7 +143,7 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		polBytes, _ := s.Store.DefaultPolicy.Marshal()
-		acceptWire, keys, sid, _, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
+		acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
 		if hsErr != nil {
 			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
 			return
@@ -142,15 +153,19 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		s.Store.Put(sess)
+		s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(hsCodec.Encode(entMode, acceptWire))
 
 	case 'd', 'p':
 		sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
+		if !s.Store.OwnsSession(sid, auth) {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
+			return
+		}
 		sess := s.Store.Get(sid)
 		if sess == nil {
-			s.serveDecoyHTTP(w, r, sentinel.ProbeReplayAttack)
+			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
 			return
 		}
 		sess.Touch()
@@ -193,19 +208,26 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// H2Client multiplexes MIRAGE SCL exchanges over genuine HTTP/2 (h2) with browser uTLS fingerprints
-// and XMUX-style connection pool rotation (MaxReuseRequests / MaxConnLifetime).
+// H2Client multiplexes MIRAGE SCL exchanges over HTTP/2 (h2) with browser uTLS fingerprints
+// and BOTH request-count AND byte-budget connection rotation (MaxReuseRequests + MaxBytesPerConn).
+//
+// Honest note on H2 fingerprinting: while TLS uses browser uTLS (Chrome/Firefox/iOS), the HTTP/2
+// framing layer comes from golang.org/x/net/http2 (whose SETTINGS/header order differs from real Chrome).
+// For strict H2-fingerprint resistance, place a real CDN (e.g. Cloudflare) or nginx in front of the server.
 type H2Client struct {
 	ServerAddr       string
 	Sharder          *shaper.DomainSharder
 	Fingerprint      string
 	InsecureSkip     bool
 	Pub              *mcrypto.PublicBundle
-	MaxReuseRequests uint64 // Rotate underlying H2 TCP/TLS connection every N requests (XMUX-style!)
+	ClientASN        uint32
+	MaxReuseRequests uint64 // Rotate H2 connection every N requests
+	MaxBytesPerConn  int64  // Byte budget per H2 connection (e.g. 12500 on 16KB-capped ISPs; 0 = unlimited!)
 
 	mu          sync.Mutex
 	httpClient  *http.Client
 	reqOnPool   uint64
+	bytesOnPool int64
 	PoolRotates atomic.Uint64
 	H2Requests  atomic.Uint64
 }
@@ -250,28 +272,37 @@ func (c *H2Client) newHTTP2Client() *http.Client {
 	}
 }
 
-func (c *H2Client) getClient() *http.Client {
+func (c *H2Client) getClient(estBytes int64) *http.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reqOnPool++
-	if c.MaxReuseRequests > 0 && c.reqOnPool > c.MaxReuseRequests {
+	needRotate := (c.MaxReuseRequests > 0 && c.reqOnPool > c.MaxReuseRequests) ||
+		(c.MaxBytesPerConn > 0 && c.bytesOnPool+estBytes > c.MaxBytesPerConn && c.bytesOnPool > 0)
+	if needRotate {
 		if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
 			oldTr.CloseIdleConnections()
 		}
 		c.httpClient = c.newHTTP2Client()
 		c.reqOnPool = 1
+		c.bytesOnPool = 0
 		c.PoolRotates.Add(1)
 	}
 	return c.httpClient
 }
 
+func (c *H2Client) addPoolBytes(n int64) {
+	c.mu.Lock()
+	c.bytesOnPool += n
+	c.mu.Unlock()
+}
+
 func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.SessionIDSize]byte, entMode entropy.Mode, maxDown uint16, body []byte) ([]byte, bool, string, error) {
-	token, err := mcrypto.GenerateStealthToken(c.Pub.PSK, carrierTagH2, time.Now())
+	token, err := c.Pub.GenerateKnockToken(carrierTagH2, time.Now())
 	if err != nil {
 		return nil, false, "", err
 	}
-	maskedSID := MaskSessionID(c.Pub.PSK, token[:], sid)
-	ga := base64.RawURLEncoding.EncodeToString(token[:])
+	maskedSID := MaskSessionID(c.Pub.PSK, token, sid)
+	ga := base64.RawURLEncoding.EncodeToString(token)
 	gid := encodeGID(maskedSID, reqType, entMode, maxDown)
 
 	method := http.MethodPost
@@ -295,7 +326,7 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 	}
 	req.Header.Set("Cookie", fmt.Sprintf("_ga=%s; _gid=%s", ga, gid))
 
-	resp, err := c.getClient().Do(req)
+	resp, err := c.getClient(int64(len(body)) + int64(maxDown)/2 + 512).Do(req)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -304,6 +335,7 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 	if err != nil {
 		return nil, false, resp.Proto, err
 	}
+	c.addPoolBytes(int64(len(body)) + int64(len(rBody)) + 400)
 	c.H2Requests.Add(1)
 	hasMore := strings.HasPrefix(resp.Header.Get("ETag"), `"m-`)
 	return rBody, hasMore, resp.Proto, nil
@@ -312,7 +344,8 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 func (c *H2Client) Handshake(ctx context.Context) (*session.Session, string, error) {
 	var sid [mcrypto.SessionIDSize]byte
 	_, _ = rand.Read(sid[:])
-	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v3-h2"))
+	meta := []byte(fmt.Sprintf(`{"v":3,"asn":%d}`, c.ClientASN))
+	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, meta)
 	if err != nil {
 		return nil, "", err
 	}
@@ -360,7 +393,20 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 						continue
 					}
 				}
-				batch, err := sess.PopOutboundBatch(ctx, 16384, 15*time.Millisecond)
+				maxBatch := 16384
+				maxDown := uint16(24000)
+				if c.MaxBytesPerConn > 0 && c.MaxBytesPerConn < 24000 {
+					half := int(c.MaxBytesPerConn / 2)
+					if half < 1500 {
+						half = 1500
+					}
+					maxBatch = half - 500
+					if maxBatch < 512 {
+						maxBatch = 512
+					}
+					maxDown = uint16(half)
+				}
+				batch, err := sess.PopOutboundBatch(ctx, maxBatch, 15*time.Millisecond)
 				if err != nil {
 					return
 				}
@@ -377,7 +423,7 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 				} else {
 					reqType = 'p'
 				}
-				respBody, hasMore, _, rErr := c.doH2Request(ctx, reqType, sess.ID, entropy.ModeRaw, 24000, reqBody)
+				respBody, hasMore, _, rErr := c.doH2Request(ctx, reqType, sess.ID, entropy.ModeRaw, maxDown, reqBody)
 				if rErr != nil {
 					moreHint = false
 					time.Sleep(40 * time.Millisecond)

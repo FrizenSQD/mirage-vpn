@@ -16,8 +16,9 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/shaper"
 )
 
-// BlindRelay is a zero-knowledge, disposable entry relay (can be hosted on cheap domestic/multi-ASN VDS).
-// It holds NO decryption keys and cannot even correlate sessions — it merely forwards raw TCP bytes to the exit server.
+// BlindRelay is a disposable entry relay that holds NO decryption keys and cannot read payload or SessionID.
+// Operational note: a relay still observes client source IP and connection timing (NOT zero-knowledge at L3/L4),
+// and in TLS modes the SNI should match a domain/certificate bound to the relay/CDN to avoid IP<->SNI mismatch.
 type BlindRelay struct {
 	ExitAddr        string
 	ConnectionsSeen atomic.Uint64

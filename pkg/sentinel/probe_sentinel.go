@@ -17,14 +17,13 @@ const (
 	ProbeRevokedUser  ProbeKind = "revoked_user_405"
 )
 
-// MigrateHint is pushed proactively to all active clients via FrameMigrateHint
-// BEFORE an ISP/censor blocks the currently probed server IP or domain!
+// MigrateHint is pushed proactively to active clients via FrameMigrateHint.
 type MigrateHint struct {
 	Reason          string   `json:"reason"`
-	ThreatLevel     string   `json:"threat_level"` // elevated | imminent_block
+	ThreatLevel     string   `json:"threat_level"` // imminent_block (confirmed in-path replay) | operator_manual
 	BackupEndpoints []string `json:"backup_endpoints"`
 	BackupDomains   []string `json:"backup_domains"`
-	ObservedProbes  int      `json:"observed_probes"`
+	ObservedReplays int      `json:"observed_replays"`
 	DistinctProbers int      `json:"distinct_probers"`
 	IssuedAtUnix    int64    `json:"issued_at_unix"`
 }
@@ -46,44 +45,47 @@ type probeEvent struct {
 }
 
 // Config configures the active-probing early-warning detector.
+//
+// ANTI-ORACLE DESIGN (v3.1):
+//   Anyone on the internet (including a censor hunting for backup IPs!) can send 400 garbage or 405 forged cookies
+//   from 3 IPs. Therefore, automatic client migration triggers ONLY on confirmed `ProbeReplayAttack`
+//   (replaying a genuine previously captured StealthToken — proof of an active in-path MITM/DPI censor!).
+//   Random 400/405 scans are counted for operator telemetry only and NEVER reveal backup endpoints automatically.
 type Config struct {
-	Window              time.Duration // Sliding observation window (default 60s)
-	BurstThreshold      int           // Total weighted suspicious probes to trigger early warning (default 6)
-	DistinctIPThreshold int           // Unique probing source IPs indicating distributed censor scan (default 3)
-	Cooldown            time.Duration // Minimum interval between broadcast migration alerts (default 120s)
-	BackupEndpoints     []string      // Standby server/relay endpoints announced to clients
-	BackupDomains       []string      // Standby decoy/SNI domains
+	Window          time.Duration // Sliding observation window (default 60s)
+	ReplayThreshold int           // Confirmed in-path token replays required to trigger migration (default 2)
+	Cooldown        time.Duration // Minimum interval between broadcast migration alerts (default 120s)
+	BackupEndpoints []string
+	BackupDomains   []string
 }
 
 func DefaultConfig(backupEndpoints, backupDomains []string) Config {
 	return Config{
-		Window:              60 * time.Second,
-		BurstThreshold:      6,
-		DistinctIPThreshold: 3,
-		Cooldown:            120 * time.Second,
-		BackupEndpoints:     backupEndpoints,
-		BackupDomains:       backupDomains,
+		Window:          60 * time.Second,
+		ReplayThreshold: 2,
+		Cooldown:        120 * time.Second,
+		BackupEndpoints: backupEndpoints,
+		BackupDomains:   backupDomains,
 	}
 }
 
-// ProbeSentinel watches SilentMirror anomalies and warns clients to migrate proactively before IP blocking.
+// ProbeSentinel watches SilentMirror anomalies and warns clients ONLY upon confirmed in-path replay attacks
+// (preventing unauthenticated external scanners from triggering a migration oracle to harvest backup IPs).
 type ProbeSentinel struct {
-	mu       sync.Mutex
-	cfg      Config
-	events   []probeEvent
-	lastWarn time.Time
-	onAlert  func(hint MigrateHint)
+	mu          sync.Mutex
+	cfg         Config
+	events      []probeEvent
+	lastWarn    time.Time
+	total400405 int
+	onAlert     func(hint MigrateHint)
 }
 
 func New(cfg Config, onAlert func(hint MigrateHint)) *ProbeSentinel {
 	if cfg.Window <= 0 {
 		cfg.Window = 60 * time.Second
 	}
-	if cfg.BurstThreshold <= 0 {
-		cfg.BurstThreshold = 6
-	}
-	if cfg.DistinctIPThreshold <= 0 {
-		cfg.DistinctIPThreshold = 3
+	if cfg.ReplayThreshold <= 0 {
+		cfg.ReplayThreshold = 2
 	}
 	if cfg.Cooldown <= 0 {
 		cfg.Cooldown = 120 * time.Second
@@ -94,7 +96,8 @@ func New(cfg Config, onAlert func(hint MigrateHint)) *ProbeSentinel {
 	}
 }
 
-// RecordProbe ingests a suspicious probe from remoteAddr and triggers early-warning migration if thresholds are crossed.
+// RecordProbe ingests an anomaly event. Unauthenticated 400/405 scans are logged for telemetry only;
+// ONLY confirmed in-path ProbeReplayAttack events can trigger automated FrameMigrateHint!
 func (ps *ProbeSentinel) RecordProbe(remoteAddr string, kind ProbeKind, now time.Time) (triggered bool, hint MigrateHint) {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -102,44 +105,36 @@ func (ps *ProbeSentinel) RecordProbe(remoteAddr string, kind ProbeKind, now time
 	}
 
 	ps.mu.Lock()
+	if kind != ProbeReplayAttack {
+		ps.total400405++
+		ps.mu.Unlock()
+		return false, MigrateHint{}
+	}
+
 	ps.events = append(ps.events, probeEvent{at: now, ip: host, kind: kind})
 
-	// Prune events outside sliding window.
 	cutoff := now.Add(-ps.cfg.Window)
 	keep := ps.events[:0]
 	distinct := make(map[string]struct{})
-	weightedScore := 0
 	for _, ev := range ps.events {
 		if !ev.at.Before(cutoff) {
 			keep = append(keep, ev)
 			distinct[ev.ip] = struct{}{}
-			switch ev.kind {
-			case ProbeReplayAttack:
-				weightedScore += 3 // Replaying a captured real token is an almost certain active censor probe!
-			case ProbeForgedCookie:
-				weightedScore += 2
-			default:
-				weightedScore += 1
-			}
 		}
 	}
 	ps.events = keep
 
-	shouldWarn := (weightedScore >= ps.cfg.BurstThreshold || len(distinct) >= ps.cfg.DistinctIPThreshold) &&
+	shouldWarn := len(ps.events) >= ps.cfg.ReplayThreshold &&
 		(ps.lastWarn.IsZero() || now.Sub(ps.lastWarn) >= ps.cfg.Cooldown)
 
 	if shouldWarn {
 		ps.lastWarn = now
-		level := "elevated"
-		if len(distinct) >= ps.cfg.DistinctIPThreshold || kind == ProbeReplayAttack {
-			level = "imminent_block"
-		}
 		hint = MigrateHint{
-			Reason:          string(kind),
-			ThreatLevel:     level,
+			Reason:          string(ProbeReplayAttack),
+			ThreatLevel:     "imminent_block",
 			BackupEndpoints: append([]string(nil), ps.cfg.BackupEndpoints...),
 			BackupDomains:   append([]string(nil), ps.cfg.BackupDomains...),
-			ObservedProbes:  len(ps.events),
+			ObservedReplays: len(ps.events),
 			DistinctProbers: len(distinct),
 			IssuedAtUnix:    now.Unix(),
 		}

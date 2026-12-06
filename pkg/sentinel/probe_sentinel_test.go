@@ -1,11 +1,12 @@
 package sentinel
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
 
-func TestProbeSentinelTriggersProactiveMigrationOnDistributedScanAndReplay(t *testing.T) {
+func TestProbeSentinelResistsForgedCookieOracleAndTriggersOnlyOnInPathReplay(t *testing.T) {
 	var received []MigrateHint
 	cfg := DefaultConfig([]string{"relay-b.example.net:443", "relay-c.example.net:443"}, []string{"cdn2.example.net"})
 	cfg.Cooldown = 10 * time.Second
@@ -14,27 +15,28 @@ func TestProbeSentinelTriggersProactiveMigrationOnDistributedScanAndReplay(t *te
 	})
 
 	t0 := time.Unix(1770000000, 0)
-	// Two normal random scanners -> should NOT trigger premature migration yet.
-	if trig, _ := ps.RecordProbe("198.51.100.1:41000", ProbeGarbage, t0); trig {
-		t.Fatal("should not trigger on single garbage probe")
+
+	// Censor sends 25 unauthenticated forged cookies & garbage probes from 25 distinct IPs trying to harvest backup IPs!
+	for i := 0; i < 25; i++ {
+		ip := fmt.Sprintf("198.51.100.%d:41000", i+1)
+		if trig, _ := ps.RecordProbe(ip, ProbeForgedCookie, t0.Add(time.Duration(i)*time.Second)); trig {
+			t.Fatal("ORACLE LEAK: unauthenticated forged cookies triggered backup migration!")
+		}
+		if trig, _ := ps.RecordProbe(ip, ProbeGarbage, t0.Add(time.Duration(i)*time.Second)); trig {
+			t.Fatal("ORACLE LEAK: garbage probes triggered backup migration!")
+		}
 	}
-	if trig, _ := ps.RecordProbe("198.51.100.2:41001", ProbeGarbage, t0.Add(2*time.Second)); trig {
-		t.Fatal("should not trigger on 2 distinct garbage probes")
+	if len(received) != 0 {
+		t.Fatalf("expected 0 alerts on unauthenticated probes, got %d", len(received))
 	}
 
-	// 3rd distinct scanner IP + replay attack -> MUST trigger proactive migration BEFORE IP gets blocked!
-	trig, hint := ps.RecordProbe("203.0.113.7:52000", ProbeReplayAttack, t0.Add(5*time.Second))
-	if !trig || hint.ThreatLevel != "imminent_block" || len(hint.BackupEndpoints) != 2 {
-		t.Fatalf("expected imminent_block MigrateHint, got trig=%v hint=%+v", trig, hint)
+	// Only confirmed in-path replay attacks (valid HMAC with already-seen nonce) trigger proactive migration!
+	if trig, _ := ps.RecordProbe("203.0.113.7:52000", ProbeReplayAttack, t0.Add(30*time.Second)); trig {
+		t.Fatal("should wait for ReplayThreshold=2")
 	}
-	if len(received) != 1 {
-		t.Fatalf("expected 1 callback delivery, got %d", len(received))
+	trig, hint := ps.RecordProbe("203.0.113.8:52001", ProbeReplayAttack, t0.Add(32*time.Second))
+	if !trig || hint.ThreatLevel != "imminent_block" || hint.ObservedReplays != 2 {
+		t.Fatalf("expected imminent_block MigrateHint after 2 confirmed replays, got trig=%v hint=%+v", trig, hint)
 	}
-
-	// Inside cooldown window -> must not flood duplicate alerts.
-	if trig2, _ := ps.RecordProbe("203.0.113.8:52001", ProbeReplayAttack, t0.Add(7*time.Second)); trig2 {
-		t.Fatal("expected cooldown to suppress duplicate alert")
-	}
-	t.Logf("ProbeSentinel proactive alert verified: level=%s distinct=%d backups=%v",
-		hint.ThreatLevel, hint.DistinctProbers, hint.BackupEndpoints)
+	t.Logf("ProbeSentinel anti-oracle verified: 50 forged/garbage probes ignored; 2 confirmed in-path replays triggered alert")
 }

@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -91,12 +92,15 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	srv := &Server{
 		Config:     cfg,
 		DialPolicy: dp,
-		ASNOracle:  telemetry.NewASNOracle(),
+		ASNOracle:  telemetry.NewASNOracle(2), // Quorum=2 + 1 vote/reporter anti-poisoning!
 		Logger:     logger,
 	}
 	srv.Store = carrier.NewSessionStoreWithLimits(id, pol, idleTimeout, maxSess, func(sess *session.Session) {
 		srv.handleSession(context.Background(), sess)
 	})
+	srv.Store.OnNewSessionWithMeta = func(sess *session.Session, clientMeta []byte, reporterID string) {
+		srv.attachASNHandlers(sess, clientMeta, reporterID)
+	}
 	if len(cfg.Users) > 0 {
 		reg := mcrypto.NewUserRegistry()
 		if err := reg.LoadUsers(cfg.Users); err != nil {
@@ -105,8 +109,8 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 		srv.Store.Users = reg
 	}
 	srv.Sentinel = sentinel.New(sentinel.DefaultConfig(cfg.BackupEndpoints, cfg.BackupDomains), func(hint sentinel.MigrateHint) {
-		logger.Printf("[mirage-sentinel] ALERT (%s): %d probes from %d IPs -> broadcasting FrameMigrateHint!",
-			hint.ThreatLevel, hint.ObservedProbes, hint.DistinctProbers)
+		logger.Printf("[mirage-sentinel] ALERT (%s): %d confirmed replays from %d IPs -> broadcasting FrameMigrateHint!",
+			hint.ThreatLevel, hint.ObservedReplays, hint.DistinctProbers)
 		if raw, err := hint.Marshal(); err == nil {
 			srv.Store.BroadcastMigrateHint(raw)
 		}
@@ -114,24 +118,53 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	return srv, nil
 }
 
-func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
-	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
+type clientHandshakeMeta struct {
+	V   int    `json:"v"`
+	ASN uint32 `json:"asn"`
+}
+
+func (s *Server) pushASNRecommendation(sess *session.Session, asn uint32) {
+	if asn == 0 {
+		return
+	}
+	rec, ok := s.ASNOracle.Recommend(asn)
+	if !ok || rec.EstimatedDownLimit <= 0 {
+		return
+	}
+	cur := sess.Policy()
+	safeMax := int(float64(rec.EstimatedDownLimit) * 0.80)
+	if safeMax >= 4500 {
+		cur.PolicyID++
+		cur.Name = "asn-collective-" + rec.StrategyName
+		cur.CarrierByteBudgetMax = safeMax
+		cur.CarrierByteBudgetMin = int(float64(safeMax) * 0.65)
+		_ = sess.PushMorphPolicy(cur)
+	}
+}
+
+func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, reporterID string) {
+	// 1. If the new client declared its provider ASN in handshake metadata and ASNOracle already has
+	//    a quorum-validated recommendation for this ASN, push it immediately via FrameMorphUpdate!
+	if len(clientMeta) > 0 {
+		var meta clientHandshakeMeta
+		if err := json.Unmarshal(clientMeta, &meta); err == nil && meta.ASN > 0 {
+			s.pushASNRecommendation(sess, meta.ASN)
+		}
+	}
+
+	// 2. Accept subsequent FrameASNReport frames using the SERVER-ASSIGNED reporterID (anti-poisoning).
 	sess.SetOnASNReport(func(raw []byte) {
 		rep, err := telemetry.UnmarshalASNReport(raw)
 		if err != nil {
 			return
 		}
-		s.ASNOracle.Ingest(rep)
-		if rec, ok := s.ASNOracle.Recommend(rep.ASN); ok && rec.EstimatedDownLimit > 0 {
-			cur := sess.Policy()
-			safeMax := int(float64(rec.EstimatedDownLimit) * 0.80)
-			if safeMax >= 4500 && safeMax < cur.CarrierByteBudgetMax {
-				cur.CarrierByteBudgetMax = safeMax
-				cur.CarrierByteBudgetMin = int(float64(safeMax) * 0.65)
-				_ = sess.PushMorphPolicy(cur)
-			}
-		}
+		s.ASNOracle.Ingest(reporterID, rep)
+		s.pushASNRecommendation(sess, rep.ASN)
 	})
+}
+
+func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
+	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
 	sess.SetOnDatagram(func(target string, payload []byte) {
 		conn, err := s.DialPolicy.DialContext(ctx, "udp", target)
 		if err != nil {

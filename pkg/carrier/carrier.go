@@ -32,16 +32,17 @@ const (
 // SessionStore is the server-side registry mapping 128-bit SessionIDs to active SCL sessions.
 // Includes automatic TTL idle eviction and MaxSessions LRU cap to prevent unbounded memory growth.
 type SessionStore struct {
-	mu            sync.RWMutex
-	Identity      *mcrypto.ServerIdentity
-	Users         *mcrypto.UserRegistry // Optional multi-user registry with per-user revocation
-	ReplayCache   *mcrypto.ReplayCache
-	DefaultPolicy shaper.MorphPolicy
-	IdleTimeout   time.Duration
-	MaxSessions   int
-	byID          map[[mcrypto.SessionIDSize]byte]*session.Session
-	sessionUser   map[[mcrypto.SessionIDSize]byte][mcrypto.UserIDSize]byte
-	OnNewSession  func(s *session.Session)
+	mu                   sync.RWMutex
+	Identity             *mcrypto.ServerIdentity
+	Users                *mcrypto.UserRegistry // Optional multi-user registry with per-user revocation
+	ReplayCache          *mcrypto.ReplayCache
+	DefaultPolicy        shaper.MorphPolicy
+	IdleTimeout          time.Duration
+	MaxSessions          int
+	byID                 map[[mcrypto.SessionIDSize]byte]*session.Session
+	sessionUser          map[[mcrypto.SessionIDSize]byte][mcrypto.UserIDSize]byte
+	OnNewSession         func(s *session.Session)
+	OnNewSessionWithMeta func(s *session.Session, clientMeta []byte, reporterID string)
 
 	evictedCount atomic.Uint64
 	stopOnce     sync.Once
@@ -80,17 +81,69 @@ func NewSessionStoreWithLimits(
 	return st
 }
 
-// VerifyStealthAccess validates either a 40-byte multi-user token (with instant revocation)
-// or a 32-byte group PSK token (when Users registry is empty or not strictly enforced).
-func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now time.Time) bool {
-	if len(token) == mcrypto.UserStealthTokenSize && st.Users != nil {
-		_, ok, _ := mcrypto.VerifyUserStealthToken(st.Identity.PSK, st.Users, carrierTag, token, now, st.ReplayCache)
-		return ok
+// AuthVerdict captures the complete result of stealth token verification on the server.
+type AuthVerdict struct {
+	Allowed  bool
+	IsReplay bool
+	Revoked  bool
+	HasUser  bool
+	UserID   [mcrypto.UserIDSize]byte
+}
+
+// VerifyStealthAccess enforces strict access control:
+//   - When multi-user mode is enabled (Users != nil && Users.Count() > 0), 32-byte group PSK tokens are
+//     STRICTLY REJECTED! Only valid, non-revoked 40-byte personal user tokens are accepted.
+//   - In single-user mode (no Users configured), 32-byte group PSK tokens are accepted.
+func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now time.Time) AuthVerdict {
+	if st.Users != nil && st.Users.Count() > 0 {
+		if len(token) != mcrypto.UserStealthTokenSize {
+			return AuthVerdict{}
+		}
+		uid, ok, replay, rev := mcrypto.VerifyUserStealthTokenDetailed(st.Identity.PSK, st.Users, carrierTag, token, now, st.ReplayCache)
+		return AuthVerdict{
+			Allowed:  ok,
+			IsReplay: replay,
+			Revoked:  rev,
+			HasUser:  true,
+			UserID:   uid,
+		}
 	}
 	if len(token) == mcrypto.StealthTokenSize {
-		return mcrypto.VerifyStealthToken(st.Identity.PSK, carrierTag, token, now, st.ReplayCache)
+		ok, replay := mcrypto.VerifyStealthTokenDetailed(st.Identity.PSK, carrierTag, token, now, st.ReplayCache)
+		return AuthVerdict{
+			Allowed:  ok,
+			IsReplay: replay,
+		}
 	}
-	return false
+	return AuthVerdict{}
+}
+
+// PutForUser stores a session, binds it to the authenticated UserID, and notifies server hooks with clientMeta + server-assigned reporterID.
+func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]byte, hasUser bool, clientMeta []byte) {
+	if hasUser {
+		st.mu.Lock()
+		st.sessionUser[s.ID] = uid
+		st.mu.Unlock()
+	}
+	st.Put(s)
+	if st.OnNewSessionWithMeta != nil {
+		reporterID := fmt.Sprintf("sid:%x", s.ID[:8])
+		if hasUser {
+			reporterID = fmt.Sprintf("uid:%x", uid[:])
+		}
+		go st.OnNewSessionWithMeta(s, clientMeta, reporterID)
+	}
+}
+
+// OwnsSession verifies that in multi-user mode, the session belongs to uid and uid is not revoked.
+func (st *SessionStore) OwnsSession(sid [mcrypto.SessionIDSize]byte, auth AuthVerdict) bool {
+	if !auth.HasUser {
+		return true
+	}
+	st.mu.RLock()
+	owner, ok := st.sessionUser[sid]
+	st.mu.RUnlock()
+	return ok && owner == auth.UserID
 }
 
 // RevokeUser revokes the user in UserRegistry and immediately terminates all their active sessions.

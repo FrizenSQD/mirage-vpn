@@ -16,41 +16,59 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/entropy"
 )
 
-// TSPUConfig configures the 6 adversarial Russian TSPU/DPI enforcement modules.
+// TSPUConfig configures the adversarial regression test harness simulating DPI/TSPU enforcement.
+// NOTE: This is a local adversarial harness for reproducible testing — NOT a substitute for live ISP field testing.
 type TSPUConfig struct {
-	// 1. Saturation Point Blackhole: silently drops all further bytes on ANY single TCP socket after N bytes (default 16,384B).
+	// 1. Saturation Point Blackhole: silently drops all bytes on ANY single TCP socket after N bytes (default 16,384B).
 	Enable16KBSaturation bool
 	SaturationBytes      int64
 
-	// 2. High-Entropy Fully-Encrypted Flow Blocker (USENIX'23 / TSPU heuristic): resets non-TLS/HTTP flows with H > 7.1 bits/byte.
+	// 2. Full-Stream & Sliding-Window (256B) High-Entropy Blocker: inspects ENTIRE connection payloads (not just first 48B!).
 	EnableHighEntropyBlock bool
 
-	// 3. Legacy VPN Signature Blocker: drops WireGuard (148B 0x01000000), OpenVPN (0x38), raw SOCKS5 (0x05).
+	// 3. Legacy VPN Signature Blocker: drops WireGuard (148B/92B) and OpenVPN (0x38).
 	EnableSignatureBlock bool
 
-	// 4. UDP/QUIC Blackhole: drops 100% of UDP traffic (testing AutoCircular evacuation).
+	// 4. UDP/QUIC Blackhole: drops 100% of UDP packets.
 	EnableUDPBlackhole bool
+
+	// 5. Realistic WAN RTT injection (e.g. 60ms = 30ms each way, Russia <-> Europe).
+	SimulatedRTT time.Duration
+
+	// 6. Capture HTTP POST bodies for cross-request session correlation auditing!
+	CaptureBodiesForAudit bool
 }
 
 func StrictTSPUConfig() TSPUConfig {
 	return TSPUConfig{
 		Enable16KBSaturation:   true,
-		SaturationBytes:        16384, // Real-world 16 KB Russian TSPU threshold!
+		SaturationBytes:        16384,
 		EnableHighEntropyBlock: true,
 		EnableSignatureBlock:   true,
 		EnableUDPBlackhole:     false,
+		CaptureBodiesForAudit:  true,
 	}
+}
+
+// CorrelationReport measures whether a passive DPI can link separate HTTP requests into one VPN session.
+type CorrelationReport struct {
+	SampledBodies       int
+	MaxCommonPrefix     int
+	CorrelatedPairs8B   int // Pairs sharing >= 8 identical leading bytes (in v1 this was 100% of pairs!)
+	WorstBodyShannon    float64
+	LowestPrintablePct  float64
+	Linkable            bool
 }
 
 // TSPUStats records exact DPI enforcement counters across all inspected connections.
 type TSPUStats struct {
-	TotalTCPConnections   uint64
-	MaxBytesOnAnySocket   uint64
-	TotalBytesInspected   uint64
-	Saturation16KBDrops   uint64
-	HighEntropyBlocks     uint64
-	SignatureBlocks       uint64
-	UDPPacketsDropped     uint64
+	TotalTCPConnections uint64
+	MaxBytesOnAnySocket uint64
+	TotalBytesInspected uint64
+	Saturation16KBDrops uint64
+	HighEntropyBlocks   uint64
+	SignatureBlocks     uint64
+	UDPPacketsDropped   uint64
 }
 
 // TSPUSimulator acts as an in-path adversarial DPI middlebox between client and server.
@@ -65,6 +83,10 @@ type TSPUSimulator struct {
 	entropyBlocks atomic.Uint64
 	sigBlocks     atomic.Uint64
 	udpDrops      atomic.Uint64
+
+	auditMu          sync.Mutex
+	capturedRequests [][]byte
+	capturedBodies   [][]byte
 }
 
 func NewTSPUSimulator(upstream string, cfg TSPUConfig) *TSPUSimulator {
@@ -89,6 +111,69 @@ func (t *TSPUSimulator) Stats() TSPUStats {
 	}
 }
 
+// CapturedRawRequests returns raw wire client requests (useful for active replay probing!).
+func (t *TSPUSimulator) CapturedRawRequests() [][]byte {
+	t.auditMu.Lock()
+	defer t.auditMu.Unlock()
+	out := make([][]byte, len(t.capturedRequests))
+	copy(out, t.capturedRequests)
+	return out
+}
+
+// AuditCrossRequestCorrelation analyzes ALL captured HTTP POST bodies for shared prefixes & full-body entropy.
+func (t *TSPUSimulator) AuditCrossRequestCorrelation() CorrelationReport {
+	t.auditMu.Lock()
+	bodies := make([][]byte, len(t.capturedBodies))
+	copy(bodies, t.capturedBodies)
+	t.auditMu.Unlock()
+
+	rep := CorrelationReport{
+		SampledBodies:      len(bodies),
+		LowestPrintablePct: 100.0,
+	}
+	for _, b := range bodies {
+		st := entropy.Analyze(b)
+		if st.MaxWindowShannon > rep.WorstBodyShannon {
+			rep.WorstBodyShannon = st.MaxWindowShannon
+		}
+		if pct := st.PrintableRatio * 100; pct < rep.LowestPrintablePct {
+			rep.LowestPrintablePct = pct
+		}
+	}
+
+	limit := len(bodies)
+	if limit > 80 {
+		limit = 80
+	}
+	for i := 0; i < limit; i++ {
+		for j := i + 1; j < limit; j++ {
+			lcp := commonPrefixLen(bodies[i], bodies[j])
+			if lcp > rep.MaxCommonPrefix {
+				rep.MaxCommonPrefix = lcp
+			}
+			if lcp >= 8 {
+				rep.CorrelatedPairs8B++
+			}
+		}
+	}
+	// If >= 8 leading bytes match between requests, passive DPI can trivially link the session!
+	rep.Linkable = rep.CorrelatedPairs8B > 0
+	return rep
+}
+
+func commonPrefixLen(a, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
 func (t *TSPUSimulator) ServeTCP(ctx context.Context, ln net.Listener) error {
 	go func() {
 		<-ctx.Done()
@@ -108,7 +193,6 @@ func (t *TSPUSimulator) ServeTCP(ctx context.Context, ln net.Listener) error {
 	}
 }
 
-// ServeUDPBlackhole absorbs and drops every UDP packet when EnableUDPBlackhole is enabled.
 func (t *TSPUSimulator) ServeUDPBlackhole(ctx context.Context, conn *net.UDPConn) error {
 	go func() {
 		<-ctx.Done()
@@ -130,19 +214,16 @@ func hasLegacyVPNSignature(b []byte) bool {
 	if len(b) == 0 {
 		return false
 	}
-	// WireGuard Handshake Initiation (148B starting with 0x01 0x00 0x00 0x00) or Response (92B 0x02 0x00 0x00 0x00)
 	if (len(b) == 148 && bytes.HasPrefix(b, []byte{0x01, 0x00, 0x00, 0x00})) ||
 		(len(b) == 92 && bytes.HasPrefix(b, []byte{0x02, 0x00, 0x00, 0x00})) {
 		return true
 	}
-	// OpenVPN TCP (2B length + P_CONTROL_HARD_RESET_CLIENT_V2 0x38)
 	if len(b) >= 3 && b[2] == 0x38 {
 		plen := int(binary.BigEndian.Uint16(b[:2]))
 		if plen >= 14 && plen <= 200 {
 			return true
 		}
 	}
-	// Raw OpenVPN UDP
 	if b[0] == 0x38 && len(b) >= 14 && len(b) <= 100 {
 		return true
 	}
@@ -153,6 +234,12 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 	defer client.Close()
 	t.totalConns.Add(1)
 
+	oneWay := t.Config.SimulatedRTT / 2
+	if oneWay > 0 {
+		// Simulate TCP SYN + SYN-ACK RTT penalty on every newly opened TCP connection!
+		time.Sleep(t.Config.SimulatedRTT)
+	}
+
 	upstream, err := net.DialTimeout("tcp", t.Upstream, 4*time.Second)
 	if err != nil {
 		return
@@ -161,7 +248,6 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 
 	var sockBytes atomic.Int64
 	var blackholed atomic.Bool
-	var inspectedFirst atomic.Bool
 	var rstTriggered atomic.Bool
 
 	recordBytes := func(n int) {
@@ -183,39 +269,47 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 		}
 	}
 
-	inspectInitial := func(chunk []byte) bool {
-		if inspectedFirst.Swap(true) {
-			return true
-		}
-		if t.Config.EnableSignatureBlock && hasLegacyVPNSignature(chunk) {
-			t.sigBlocks.Add(1)
-			rstTriggered.Store(true)
-			return false
-		}
-		if t.Config.EnableHighEntropyBlock {
-			st := entropy.Analyze(chunk)
-			if st.TriggersEntropyDPI {
-				t.entropyBlocks.Add(1)
-				rstTriggered.Store(true)
-				return false
-			}
-		}
-		return true
-	}
+	var clientStreamBuf bytes.Buffer
+	var streamMu sync.Mutex
 
-	relay := func(dst, src net.Conn, checkFirst bool) {
+	relay := func(dst, src net.Conn, isClientToServer bool) {
 		buf := make([]byte, 4096)
-		// Aggregate small split segments up to 64B only for raw high-entropy/signature checks if needed.
-		var firstAcc []byte
+		sigChecked := false
 		for {
 			n, rErr := src.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
-				if checkFirst && !inspectedFirst.Load() {
-					firstAcc = append(firstAcc, chunk...)
-					if len(firstAcc) >= 48 || rErr != nil {
-						if !inspectInitial(firstAcc) {
-							// Simulate abrupt DPI TCP RST!
+				if oneWay > 0 {
+					time.Sleep(oneWay)
+				}
+				if isClientToServer {
+					streamMu.Lock()
+					if clientStreamBuf.Len() < 32768 {
+						clientStreamBuf.Write(chunk)
+					}
+					fullSoFar := append([]byte(nil), clientStreamBuf.Bytes()...)
+					streamMu.Unlock()
+
+					if !sigChecked && (len(fullSoFar) >= 48 || rErr != nil) {
+						sigChecked = true
+						if t.Config.EnableSignatureBlock && hasLegacyVPNSignature(fullSoFar) {
+							t.sigBlocks.Add(1)
+							rstTriggered.Store(true)
+							if tc, ok := client.(*net.TCPConn); ok {
+								_ = tc.SetLinger(0)
+							}
+							_ = client.Close()
+							_ = upstream.Close()
+							return
+						}
+					}
+
+					// FULL-STREAM + 256B SLIDING WINDOW entropy inspection (NOT limited to first 48 bytes!).
+					if t.Config.EnableHighEntropyBlock && len(fullSoFar) >= 48 {
+						st := entropy.Analyze(fullSoFar)
+						if st.TriggersEntropyDPI {
+							t.entropyBlocks.Add(1)
+							rstTriggered.Store(true)
 							if tc, ok := client.(*net.TCPConn); ok {
 								_ = tc.SetLinger(0)
 							}
@@ -225,9 +319,10 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 						}
 					}
 				}
+
 				recordBytes(n)
 				if blackholed.Load() {
-					// Real Russian TSPU 16KB behavior: SILENT BLACKHOLE (no RST, no FIN, packets vanish until client timeout!).
+					// Real Russian TSPU 16KB behavior: SILENT BLACKHOLE until client timeout.
 					select {
 					case <-ctx.Done():
 						return
@@ -240,6 +335,12 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 				}
 			}
 			if rErr != nil {
+				if isClientToServer && t.Config.CaptureBodiesForAudit {
+					streamMu.Lock()
+					raw := append([]byte(nil), clientStreamBuf.Bytes()...)
+					streamMu.Unlock()
+					t.recordAuditSample(raw)
+				}
 				if !rstTriggered.Load() && !blackholed.Load() {
 					if tc, ok := dst.(*net.TCPConn); ok {
 						_ = tc.CloseWrite()
@@ -263,49 +364,110 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 	wg.Wait()
 }
 
-// ActiveProbeResult summarizes what a TSPU active prober observes when interrogating a server.
+func (t *TSPUSimulator) recordAuditSample(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	t.auditMu.Lock()
+	defer t.auditMu.Unlock()
+	if len(t.capturedRequests) < 32 {
+		t.capturedRequests = append(t.capturedRequests, raw)
+	}
+	if bytes.HasPrefix(raw, []byte("POST ")) {
+		if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx > 0 {
+			body := raw[idx+4:]
+			if len(body) >= 32 && len(t.capturedBodies) < 200 {
+				t.capturedBodies = append(t.capturedBodies, body)
+			}
+		}
+	}
+}
+
+// ActiveProbeResult strictly enforces nginx-parity active probing criteria (would FAIL MIRAGE v1!).
 type ActiveProbeResult struct {
-	PlainHTTPStatus     int
-	PlainHTTPLooksWeb   bool
-	ForgedCookieLooksWeb bool
-	RawGarbageResetClean bool
+	RootGETStatus       int  // MUST be 200
+	UnknownGETStatus    int  // MUST be 404 (not 200!)
+	PlainPOSTStatus     int  // MUST be 405
+	ForgedCookieStatus  int  // MUST equal PlainPOSTStatus (zero oracle!)
+	GarbageStatusLine   string // MUST be "HTTP/1.1 400 Bad Request" (NEVER 200 OK!)
+	ReplayProbeStatus   int  // Replaying captured client request MUST NOT return 200!
 	DetectedAsVPN       bool
 }
 
-// RunActiveProbe simulates a censor's active probing scanner against targetAddr.
-func RunActiveProbe(targetAddr string) ActiveProbeResult {
+// RunActiveProbe simulates a strict censor active-probing scanner against targetAddr.
+func RunActiveProbe(targetAddr string, capturedRealRequest []byte) ActiveProbeResult {
 	res := ActiveProbeResult{}
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 
-	// Probe 1: Normal browser HTTP GET.
+	// Probe 1: GET / -> 200 OK
 	if resp, err := client.Get("http://" + targetAddr + "/"); err == nil {
-		body, _ := io.ReadAll(resp.Body)
+		res.RootGETStatus = resp.StatusCode
+		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		res.PlainHTTPStatus = resp.StatusCode
-		res.PlainHTTPLooksWeb = resp.StatusCode == 200 && strings.Contains(string(body), "<html")
 	}
 
-	// Probe 2: Forged Cookie POST (simulating heuristic proxy probe).
-	req, _ := http.NewRequest("POST", "http://"+targetAddr+"/api/v2/telemetry/events", strings.NewReader(`{"probe":true}`))
-	req.Header.Set("Cookie", "_ga=AAAAAAAAAAAAAAAA; _gid=BBBBBBBBBBBBBBBB")
-	if resp, err := client.Do(req); err == nil {
-		body, _ := io.ReadAll(resp.Body)
+	// Probe 2: GET /random-unknown-path -> MUST be 404 Not Found!
+	if resp, err := client.Get("http://" + targetAddr + "/probe-not-found-74912"); err == nil {
+		res.UnknownGETStatus = resp.StatusCode
+		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		res.ForgedCookieLooksWeb = resp.StatusCode == 200 && strings.Contains(string(body), "<html")
 	}
 
-	// Probe 3: Raw garbage bytes (simulating nmap / protocol scanner).
+	// Probe 3: POST without Cookie vs POST with forged Cookie -> MUST match identically (405)!
+	if req, err := http.NewRequest("POST", "http://"+targetAddr+"/api/v2/telemetry/events", strings.NewReader(`{"a":1}`)); err == nil {
+		if resp, dErr := client.Do(req); dErr == nil {
+			res.PlainPOSTStatus = resp.StatusCode
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}
+	if req, err := http.NewRequest("POST", "http://"+targetAddr+"/api/v2/telemetry/events", strings.NewReader(`{"a":1}`)); err == nil {
+		req.Header.Set("Cookie", "_ga=AAAAAAAAAAAAAAAA; _gid=BBBBBBBBBBBBBBBB")
+		if resp, dErr := client.Do(req); dErr == nil {
+			res.ForgedCookieStatus = resp.StatusCode
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}
+
+	// Probe 4: Raw binary garbage -> MUST receive HTTP 400 Bad Request (real nginx behavior)!
 	if conn, err := net.DialTimeout("tcp", targetAddr, 2*time.Second); err == nil {
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-		_, _ = conn.Write([]byte{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04})
-		buf := make([]byte, 512)
-		n, _ := conn.Read(buf)
+		_, _ = conn.Write([]byte{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, '\r', '\n', '\r', '\n'})
+		rawResp, _ := io.ReadAll(conn)
 		_ = conn.Close()
-		// Server responding with standard HTTP decoy or closing cleanly reveals zero VPN oracle.
-		res.RawGarbageResetClean = (n == 0) || strings.Contains(string(buf[:n]), "HTTP/1.1")
+		if idx := bytes.Index(rawResp, []byte("\r\n")); idx > 0 {
+			res.GarbageStatusLine = string(rawResp[:idx])
+		}
 	}
 
-	res.DetectedAsVPN = !(res.PlainHTTPLooksWeb && res.ForgedCookieLooksWeb && res.RawGarbageResetClean)
+	// Probe 5: Replay a real intercepted client HTTP request -> ReplayCache MUST reject and return 405!
+	if len(capturedRealRequest) > 0 {
+		if conn, err := net.DialTimeout("tcp", targetAddr, 2*time.Second); err == nil {
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Write(capturedRealRequest)
+			rawResp, _ := io.ReadAll(conn)
+			_ = conn.Close()
+			if strings.HasPrefix(string(rawResp), "HTTP/1.1 405") {
+				res.ReplayProbeStatus = 405
+			} else if strings.HasPrefix(string(rawResp), "HTTP/1.1 200") {
+				res.ReplayProbeStatus = 200
+			} else if strings.HasPrefix(string(rawResp), "HTTP/1.1 404") {
+				res.ReplayProbeStatus = 404
+			}
+		}
+	}
+
+	replayOK := len(capturedRealRequest) == 0 || (res.ReplayProbeStatus != 200 && res.ReplayProbeStatus != 0)
+	res.DetectedAsVPN = !(res.RootGETStatus == 200 &&
+		res.UnknownGETStatus == 404 &&
+		res.PlainPOSTStatus == 405 &&
+		res.ForgedCookieStatus == res.PlainPOSTStatus &&
+		res.GarbageStatusLine == "HTTP/1.1 400 Bad Request" &&
+		replayOK)
 	return res
 }
 
@@ -318,7 +480,6 @@ func BaselineLongTCPTest(tspuAddr string, transferBytes int) (transferred int, e
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(1200 * time.Millisecond))
 
-	// Valid TLS-like prefix to bypass entropy check, isolating the 16KB saturation drop!
 	buf := bytes.Repeat([]byte("GET /stream HTTP/1.1\r\nHost: vps.example.com\r\n\r\n"), transferBytes/47+1)[:transferBytes]
 	go func() {
 		_, _ = conn.Write(buf)

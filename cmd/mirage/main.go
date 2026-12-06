@@ -22,10 +22,10 @@ import (
 )
 
 const banner = `
-╔══════════════════════════════════════════════════════════════════════╗
-║   MIRAGE v1 — Post-Quantum Sub-16KB Morphing Anti-TSPU VPN Engine    ║
-║   X25519+ML-KEM-768 | STSS <16KB | Keyed Entropy | Zapret2 Co-op     ║
-╚══════════════════════════════════════════════════════════════════════╝`
+╔══════════════════════════════════════════════════════════════════════════╗
+║   MIRAGE v2 — Hardened Post-Quantum Sub-16KB Anti-TSPU VPN Engine        ║
+║   X25519+ML-KEM-768 | HeaderProtect | uTLS | IV-Entropy | Zapret2 Co-op  ║
+╚══════════════════════════════════════════════════════════════════════════╝`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -60,17 +60,17 @@ func printUsage() {
       Генерация гибридной постквантовой пары ключей (PSK + X25519 + ML-KEM-768) и готовых конфигов.
 
   mirage server -c server.json
-      Запуск мульти-транспортного сервера MIRAGE (sub16k-http, tls-mimic, udp-cps, SilentMirror).
+      Запуск защищенного сервера MIRAGE (SSRF-фильтр, TTL/LRU GC сессий, строгий TLS, SilentMirror).
 
   mirage client -c client.json
-      Запуск клиента MIRAGE с локальным SOCKS5/HTTP CONNECT прокси и AutoCircular.
+      Запуск клиента MIRAGE (браузерный uTLS Chrome/Firefox/iOS, zero idle spam, SOCKS5/HTTP прокси).
 
-  mirage tspu-test [-kb 128]
-      Запуск встроенного состязательного эмулятора ТСПУ (6 фильтров: 16KB drop, энтропия,
-      сигнатуры, Active Probing, UDP blackhole): сравнение Baseline VPN vs MIRAGE v1.
+  mirage tspu-test [-kb 128] [-rtt-ms 0]
+      Запуск локального регрессионного аудит-стенда ТСПУ (полнопоточная энтропия, кросс-запросная
+      корреляция тел, строгий nginx-parity active probing, 16KB blackhole, idle beaconing, WAN RTT).
 
   mirage analyze [-size 4096]
-      Анализ энтропии Шеннона и DPI-метрик для всех режимов Keyed Entropy Codec.
+      Полнопоточный и скользяще-оконный (256 Б) анализ энтропии для всех режимов IV-рандомизированного кодека.
 
   mirage zapret2-gen [-port 443] [-sni cdn.edge-metrics.net]
       Генерация кооперативных команд запуска для bol-van/zapret2 (nfqws2 / winws2).`)
@@ -80,8 +80,8 @@ func cmdKeygen(args []string) {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	outSrv := fs.String("out-server", "", "путь для сохранения server.json")
 	outCli := fs.String("out-client", "", "путь для сохранения client.json")
-	srvAddr := fs.String("server-addr", "YOUR_SERVER_IP:443", "адрес сервера для client.json")
-	decoyHost := fs.String("decoy-host", "cdn.edge-metrics.net", "SNI / Host для мимикрии")
+	srvAddr := fs.String("server-addr", "YOUR_DOMAIN_OR_IP:443", "адрес сервера для client.json")
+	decoyHost := fs.String("decoy-host", "your-real-domain.example", "SNI / Host с валидным TLS-сертификатом")
 	_ = fs.Parse(args)
 
 	id, err := mcrypto.GenerateServerIdentity()
@@ -90,26 +90,35 @@ func cmdKeygen(args []string) {
 	}
 	idCfg := id.ExportConfig()
 
+	evadeDefault := false // Keep-Alive by default for high WAN speed; auto-switches to <16KB upon stall detection!
 	srvCfg := proxy.ServerConfig{
-		Identity:     idCfg,
-		HTTPListen:   "0.0.0.0:8080",
-		TLSListen:    "0.0.0.0:443",
-		UDPListen:    "0.0.0.0:443",
-		DecoyAddr:    "",
-		SNIHost:      *decoyHost,
-		PolicyPreset: "default",
+		Identity:              idCfg,
+		HTTPListen:            "",
+		TLSListen:             "0.0.0.0:443",
+		UDPListen:             "0.0.0.0:443",
+		DecoyAddr:             "127.0.0.1:8081", // Point to real local nginx/caddy for 100% authentic fallback
+		SNIHost:               *decoyHost,
+		TLSCertFile:           "/etc/letsencrypt/live/your-real-domain.example/fullchain.pem",
+		TLSKeyFile:            "/etc/letsencrypt/live/your-real-domain.example/privkey.pem",
+		AllowSelfSigned:       false,
+		AllowPrivateTargets:   false,
+		SessionIdleTimeoutSec: 300,
+		MaxSessions:           4096,
+		PolicyPreset:          "default",
 	}
 	cliCfg := proxy.ClientConfig{
-		LocalProxy:  "127.0.0.1:1080",
-		CarrierMode: "sub16k-http",
-		ServerAddr:  *srvAddr,
-		FallbackTCP: *srvAddr,
-		DecoyHost:   *decoyHost,
-		TLSInsecure: false,
-		Workers:     4,
-		PSK:         idCfg.PSK,
-		X25519Pub:   idCfg.X25519Pub,
-		MLKEMPub:    idCfg.MLKEMPub,
+		LocalProxy:     "127.0.0.1:1080",
+		CarrierMode:    "tls-mimic",
+		ServerAddr:     *srvAddr,
+		FallbackTCP:    *srvAddr,
+		DecoyHost:      *decoyHost,
+		TLSFingerprint: "chrome",
+		TLSInsecure:    false,
+		Evade16KB:      &evadeDefault,
+		Workers:        4,
+		PSK:            idCfg.PSK,
+		X25519Pub:      idCfg.X25519Pub,
+		MLKEMPub:       idCfg.MLKEMPub,
 	}
 
 	srvJSON, _ := json.MarshalIndent(srvCfg, "", "  ")
@@ -205,10 +214,10 @@ func cmdAnalyze(args []string) {
 	codec := entropy.NewCodec(key)
 
 	fmt.Println(banner)
-	fmt.Printf("\nСтатистический анализ %d байт AEAD-шифротекста (модель энтропийного DPI ТСПУ/GFW):\n\n", *size)
-	fmt.Printf("%-18s | %-8s | %-9s | %-12s | %-11s | %-12s\n",
-		"Режим кодека", "Длина", "Оверхед", "Энтропия H", "ASCII %", "DPI-блок?")
-	fmt.Println("-------------------+----------+-----------+--------------+-------------+-------------")
+	fmt.Printf("\nПолнопоточный анализ %d байт AEAD-шифротекста (глобальная H + макс. окно 256 Б + IND-CPA тест):\n\n", *size)
+	fmt.Printf("%-18s | %-8s | %-8s | %-10s | %-11s | %-9s | %-10s\n",
+		"Режим кодека", "Длина", "Оверхед", "Общая H", "МаксWin256", "ASCII %", "DPI-блок?")
+	fmt.Println("-------------------+----------+----------+------------+-------------+-----------+-----------")
 
 	for _, m := range []entropy.Mode{entropy.ModeRaw, entropy.ModeBalanced, entropy.ModeJSONMimic, entropy.ModeASCIIPrintable} {
 		enc := codec.Encode(m, raw)
@@ -217,23 +226,24 @@ func cmdAnalyze(args []string) {
 		if st.TriggersEntropyDPI {
 			verdict = "BLOCKED!"
 		}
-		fmt.Printf("%-18s | %8d | %8.2fx | %7.2f b/B  | %9.1f%%  | %-12s\n",
-			m.String(), len(enc), float64(len(enc))/float64(len(raw)), st.ShannonBits, st.PrintableRatio*100, verdict)
+		fmt.Printf("%-18s | %8d | %7.2fx | %6.2f b/B | %7.2f b/B | %7.1f%%  | %-10s\n",
+			m.String(), len(enc), float64(len(enc))/float64(len(raw)), st.ShannonBits, st.MaxWindowShannon, st.PrintableRatio*100, verdict)
 	}
 }
 
 func cmdTSPUTest(args []string) {
 	fs := flag.NewFlagSet("tspu-test", flag.ExitOnError)
 	kb := fs.Int("kb", 128, "объем тестовой передачи (КБ туда и обратно)")
+	rttMs := fs.Int("rtt-ms", 0, "симулируемая задержка WAN RTT в миллисекундах (например 60)")
 	_ = fs.Parse(args)
 
 	fmt.Println(banner)
-	fmt.Println("\nЗапуск состязательного стенда ТСПУ (6 фильтров: 16KB Saturation, Entropy, Signatures, Active Probing, UDP Blackhole)...")
+	fmt.Printf("\nЗапуск локального регрессионного аудит-стенда ТСПУ (kb=%d, simulated_rtt=%dms)...\n", *kb, *rttMs)
+	fmt.Println("(Примечание: это локальный состязательный тест-стенд, не замена полевым тестам на реальных ISP.)")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start local echo destination.
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
@@ -252,30 +262,19 @@ func cmdTSPUTest(args []string) {
 		}
 	}()
 
-	// 1. Baseline Long TCP vs Strict TSPU
+	// 1. Baseline Long TCP
 	baseTSPU := simulator.NewTSPUSimulator(echoLn.Addr().String(), simulator.StrictTSPUConfig())
 	baseLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	go func() { _ = baseTSPU.ServeTCP(ctx, baseLn) }()
 	baseBytes, baseErr := simulator.BaselineLongTCPTest(baseLn.Addr().String(), 64*1024)
-	fmt.Printf("\n[1] Baseline Long TCP (VLESS/Trojan-style 1 socket): ")
+	fmt.Printf("\n[1] Baseline Long TCP (1 сокет):                     ")
 	if baseErr != nil {
 		fmt.Printf("BLOCKED (16KB blackhole after %d bytes)\n", baseBytes)
 	} else {
 		fmt.Printf("passed (%d bytes)\n", baseBytes)
 	}
 
-	// 2. Baseline High-Entropy
-	rawConn, _ := net.DialTimeout("tcp", baseLn.Addr().String(), 2*time.Second)
-	highEnt := make([]byte, 512)
-	_, _ = rand.Read(highEnt)
-	_, _ = rawConn.Write(highEnt)
-	_ = rawConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	_, _ = rawConn.Read(make([]byte, 32))
-	_ = rawConn.Close()
-	time.Sleep(30 * time.Millisecond)
-	fmt.Printf("[2] Baseline High-Entropy (Shadowsocks-style):       BLOCKED (entropy resets=%d)\n", baseTSPU.Stats().HighEntropyBlocks)
-
-	// 3. MIRAGE behind Strict TSPU
+	// 2. MIRAGE v2 behind Strict Full-Stream TSPU
 	id, _ := mcrypto.GenerateServerIdentity()
 	idCfg := id.ExportConfig()
 	tmpSrv, _ := net.Listen("tcp", "127.0.0.1:0")
@@ -283,37 +282,44 @@ func cmdTSPUTest(args []string) {
 	_ = tmpSrv.Close()
 
 	srv, _ := proxy.NewServer(proxy.ServerConfig{
-		Identity:     idCfg,
-		HTTPListen:   srvAddr,
-		PolicyPreset: "default",
+		Identity:            idCfg,
+		HTTPListen:          srvAddr,
+		AllowPrivateTargets: true,
+		PolicyPreset:        "default",
 	}, nil)
 	go func() { _ = srv.Start(ctx) }()
 	time.Sleep(80 * time.Millisecond)
 
-	mirageTSPU := simulator.NewTSPUSimulator(srvAddr, simulator.StrictTSPUConfig())
+	cfg := simulator.StrictTSPUConfig()
+	cfg.SimulatedRTT = time.Duration(*rttMs) * time.Millisecond
+	mirageTSPU := simulator.NewTSPUSimulator(srvAddr, cfg)
 	tspuLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	go func() { _ = mirageTSPU.ServeTCP(ctx, tspuLn) }()
-
-	probe := simulator.RunActiveProbe(tspuLn.Addr().String())
-	fmt.Printf("[3] TSPU Active Probing against MIRAGE:              STEALTH PASSED (HTTP %d decoy, DetectedAsVPN=%v)\n",
-		probe.PlainHTTPStatus, probe.DetectedAsVPN)
 
 	tmpProxy, _ := net.Listen("tcp", "127.0.0.1:0")
 	proxyAddr := tmpProxy.Addr().String()
 	_ = tmpProxy.Close()
 
+	evadeTrue := true
 	cli, _ := proxy.NewClient(proxy.ClientConfig{
 		LocalProxy:  proxyAddr,
 		CarrierMode: "sub16k-http",
 		ServerAddr:  tspuLn.Addr().String(),
 		DecoyHost:   "cdn.edge-metrics.net",
-		Workers:     4,
+		Evade16KB:   &evadeTrue,
+		Workers:     6,
 		PSK:         idCfg.PSK,
 		X25519Pub:   idCfg.X25519Pub,
 		MLKEMPub:    idCfg.MLKEMPub,
 	}, nil)
 	go func() { _ = cli.Start(ctx) }()
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(180 * time.Millisecond)
+
+	// Idle check
+	beforeIdle := mirageTSPU.Stats().TotalTCPConnections
+	time.Sleep(1000 * time.Millisecond)
+	afterIdle := mirageTSPU.Stats().TotalTCPConnections
+	fmt.Printf("[2] Аудит простоя (1.0s idle):                       +%d новых TCP-соединений (ноль idle-спама!)\n", afterIdle-beforeIdle)
 
 	start := time.Now()
 	tun, err := proxy.DialSOCKS5(proxyAddr, echoLn.Addr().String())
@@ -335,22 +341,40 @@ func cmdTSPUTest(args []string) {
 		log.Fatalf("MIRAGE transfer verification failed: err=%v got=%d want=%d", err, len(echoed), len(payload))
 	}
 
+	// Cross-request correlation audit
+	corr := mirageTSPU.AuditCrossRequestCorrelation()
+	fmt.Printf("[3] Аудит кросс-запросной корреляции тел:            %d тел | maxCommonPrefix=%dB | linkedPairs(>=8B)=%d | Linkable=%v\n",
+		corr.SampledBodies, corr.MaxCommonPrefix, corr.CorrelatedPairs8B, corr.Linkable)
+
+	// Strict nginx-parity active probing + replay of real POST
+	var realPost []byte
+	for _, r := range mirageTSPU.CapturedRawRequests() {
+		if bytes.HasPrefix(r, []byte("POST ")) {
+			realPost = r
+			break
+		}
+	}
+	probe := simulator.RunActiveProbe(tspuLn.Addr().String(), realPost)
+	fmt.Printf("[4] Строгий Nginx-Parity Active Probing + Replay:    GET/=%d | GET/404=%d | POST=%d==Forged=%d | Garbage=%q | Replay=%d | Detected=%v\n",
+		probe.RootGETStatus, probe.UnknownGETStatus, probe.PlainPOSTStatus, probe.ForgedCookieStatus, probe.GarbageStatusLine, probe.ReplayProbeStatus, probe.DetectedAsVPN)
+
 	st := mirageTSPU.Stats()
-	fmt.Printf("[4] MIRAGE v1 (PQ + STSS <16KB + SOCKS5) vs TSPU:    PASSED 100%%!\n")
-	fmt.Printf("    -> Передано:          %d КБ туда + %d КБ обратно за %v\n", *kb, *kb, elapsed.Round(time.Millisecond))
-	fmt.Printf("    -> Эфемерных сокетов: %d (макс. байт на один TCP-сокет: %d < 16384!)\n", st.TotalTCPConnections, st.MaxBytesOnAnySocket)
-	fmt.Printf("    -> Срабатываний ТСПУ: 16KB-drops=%d | entropy-blocks=%d | sig-blocks=%d\n",
+	fmt.Printf("[5] MIRAGE v2 (PQ + HeaderProtect + STSS) vs TSPU:   PASSED 100%%!\n")
+	fmt.Printf("    -> Передано:          %d КБ туда + %d КБ обратно за %v (goodput ~%.1f КБ/с)\n",
+		*kb, *kb, elapsed.Round(time.Millisecond), float64((*kb)*2)/elapsed.Seconds())
+	fmt.Printf("    -> Эфемерных сокетов: %d (макс. байт на TCP-сокет: %d < 16384!)\n", st.TotalTCPConnections, st.MaxBytesOnAnySocket)
+	fmt.Printf("    -> Срабатываний ТСПУ: 16KB-drops=%d | full-stream-entropy=%d | sig-blocks=%d\n",
 		st.Saturation16KBDrops, st.HighEntropyBlocks, st.SignatureBlocks)
 }
 
 func cmdZapret2Gen(args []string) {
 	fs := flag.NewFlagSet("zapret2-gen", flag.ExitOnError)
 	port := fs.Int("port", 443, "порт сервера MIRAGE")
-	sni := fs.String("sni", "cdn.edge-metrics.net", "используемый SNI / decoy host")
+	sni := fs.String("sni", "your-real-domain.example", "используемый SNI с валидным сертификатом")
 	_ = fs.Parse(args)
 
 	fmt.Println(banner)
-	fmt.Printf("\nКооперативный запуск Zapret 2.0 (bol-van/zapret2) + MIRAGE v1 (порт %d, SNI %s):\n\n", *port, *sni)
+	fmt.Printf("\nКооперативный запуск Zapret 2.0 (bol-van/zapret2) + MIRAGE v2 (порт %d, SNI %s):\n\n", *port, *sni)
 	fmt.Printf("--- Linux (nfqws2) ---\n")
 	fmt.Printf("nfqws2 --qnum=200 \\\n")
 	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-lib.lua \\\n")

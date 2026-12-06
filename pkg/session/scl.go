@@ -1,0 +1,742 @@
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
+	"github.com/mirage-vpn/mirage/pkg/entropy"
+	"github.com/mirage-vpn/mirage/pkg/shaper"
+)
+
+const (
+	// MaxChunkPayload keeps single SCL data frames well below Sub-16KB budgets.
+	MaxChunkPayload   = 2800
+	sendQueueCapacity = 1024
+	retransmitEvery   = 120 * time.Millisecond
+	retransmitRTO     = 350 * time.Millisecond
+	maxRetransmits    = 12
+)
+
+var (
+	ErrSessionClosed = errors.New("mirage/session: session closed")
+	ErrStreamClosed  = errors.New("mirage/session: stream closed")
+)
+
+type queuedPacket struct {
+	seq         uint64
+	wire        []byte
+	requiresAck bool
+}
+
+type inFlightPacket struct {
+	id      uint64
+	plain   []byte // Re-sealed with a fresh Seq/Nonce on every retransmission (QUIC-style anti-DPI & replay safety)
+	seqs    []uint64
+	sentAt  time.Time
+	retries int
+}
+
+// Stats holds real-time counters for observability and adaptive scheduling.
+type Stats struct {
+	PacketsSent      uint64
+	PacketsRecv      uint64
+	BytesSent        uint64
+	BytesRecv        uint64
+	Retransmissions  uint64
+	ActiveStreams    int
+	PolicyUpdates    uint64
+	Epoch            uint16
+}
+
+// Session implements the Session Continuity Layer (SCL):
+// a single post-quantum encrypted logical VPN session spanning arbitrarily many ephemeral carriers.
+type Session struct {
+	ID       [mcrypto.SessionIDSize]byte
+	IsClient bool
+
+	cipher *mcrypto.CipherState
+	shaper *shaper.Shaper
+
+	codecMu sync.RWMutex
+	codec   *entropy.Codec
+
+	streamMu     sync.Mutex
+	streams      map[uint32]*Stream
+	nextStreamID uint32
+	acceptCh     chan *Stream
+
+	// Outbound queue & reliability tracker.
+	sendCh    chan queuedPacket
+	inflightM sync.Mutex
+	nextMsgID uint64
+	inflight  map[uint64]*inFlightPacket // msgID -> inFlightPacket
+	seqToMsg  map[uint64]uint64          // wireSeq -> msgID
+
+	// Optional callbacks.
+	OnDatagram     func(target string, payload []byte)
+	OnPolicyUpdate func(p shaper.MorphPolicy)
+
+	packetCounter atomic.Int64
+	packetsSent   atomic.Uint64
+	packetsRecv   atomic.Uint64
+	bytesSent     atomic.Uint64
+	bytesRecv     atomic.Uint64
+	retransmits   atomic.Uint64
+	policyUpdates atomic.Uint64
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func NewSession(id [mcrypto.SessionIDSize]byte, keys *mcrypto.SessionKeys, isClient bool, policy shaper.MorphPolicy) (*Session, error) {
+	cs, err := mcrypto.NewCipherState(id, keys, isClient)
+	if err != nil {
+		return nil, err
+	}
+	startID := uint32(1)
+	if !isClient {
+		startID = 2
+	}
+	s := &Session{
+		ID:           id,
+		IsClient:     isClient,
+		cipher:       cs,
+		shaper:       shaper.New(policy),
+		codec:        entropy.NewCodec(keys.EntropyKey),
+		streams:      make(map[uint32]*Stream),
+		nextStreamID: startID,
+		acceptCh:     make(chan *Stream, 64),
+		sendCh:       make(chan queuedPacket, sendQueueCapacity),
+		inflight:     make(map[uint64]*inFlightPacket),
+		seqToMsg:     make(map[uint64]uint64),
+		closedCh:     make(chan struct{}),
+	}
+	go s.retransmitLoop()
+	return s, nil
+}
+
+func (s *Session) Policy() shaper.MorphPolicy {
+	return s.shaper.Policy()
+}
+
+func (s *Session) UpdatePolicy(p shaper.MorphPolicy) {
+	s.shaper.UpdatePolicy(p)
+}
+
+func (s *Session) Codec() *entropy.Codec {
+	s.codecMu.RLock()
+	defer s.codecMu.RUnlock()
+	return s.codec
+}
+
+func (s *Session) refreshCodec() {
+	s.codecMu.Lock()
+	s.codec = entropy.NewCodec(s.cipher.EntropyKey())
+	s.codecMu.Unlock()
+}
+
+func (s *Session) Stats() Stats {
+	s.streamMu.Lock()
+	active := len(s.streams)
+	s.streamMu.Unlock()
+	return Stats{
+		PacketsSent:     s.packetsSent.Load(),
+		PacketsRecv:     s.packetsRecv.Load(),
+		BytesSent:       s.bytesSent.Load(),
+		BytesRecv:       s.bytesRecv.Load(),
+		Retransmissions: s.retransmits.Load(),
+		ActiveStreams:   active,
+		PolicyUpdates:   s.policyUpdates.Load(),
+		Epoch:           s.cipher.CurrentEpoch(),
+	}
+}
+
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.closedCh)
+		s.streamMu.Lock()
+		for _, st := range s.streams {
+			st.forceClose()
+		}
+		s.streams = make(map[uint32]*Stream)
+		s.streamMu.Unlock()
+	})
+	return nil
+}
+
+func (s *Session) Closed() <-chan struct{} {
+	return s.closedCh
+}
+
+// PushMorphPolicy (called by server) dynamically updates client shaping/entropy/Sub-16KB policy in-flight.
+func (s *Session) PushMorphPolicy(p shaper.MorphPolicy) error {
+	raw, err := p.Marshal()
+	if err != nil {
+		return err
+	}
+	s.UpdatePolicy(p)
+	return s.enqueueFrames(true, Frame{
+		Type:    FrameMorphUpdate,
+		Payload: raw,
+	})
+}
+
+// TriggerRekey advances the session to Epoch+1 (Perfect Forward Secrecy) and informs the peer.
+func (s *Session) TriggerRekey() (uint16, error) {
+	ep, err := s.cipher.Ratchet()
+	if err != nil {
+		return 0, err
+	}
+	s.refreshCodec()
+	err = s.enqueueFrames(true, Frame{
+		Type:        FrameRekey,
+		SeqOrOffset: uint64(ep),
+	})
+	return ep, err
+}
+
+// SendDatagram encapsulates a UDP datagram directly inside SCL.
+func (s *Session) SendDatagram(target string, payload []byte) error {
+	raw, err := EncodeDatagramPayload(target, payload)
+	if err != nil {
+		return err
+	}
+	return s.enqueueFrames(false, Frame{
+		Type:    FrameDatagram,
+		Payload: raw,
+	})
+}
+
+func (s *Session) enqueueFrames(requiresAck bool, frames ...Frame) error {
+	select {
+	case <-s.closedCh:
+		return ErrSessionClosed
+	default:
+	}
+
+	plain, err := MarshalFrames(frames...)
+	if err != nil {
+		return err
+	}
+	flags := byte(0)
+	if requiresAck {
+		flags = 0x01
+	}
+	wire, seq, err := s.cipher.SealPacket(flags, plain)
+	if err != nil {
+		return err
+	}
+
+	if requiresAck {
+		s.inflightM.Lock()
+		s.nextMsgID++
+		mid := s.nextMsgID
+		s.inflight[mid] = &inFlightPacket{
+			id:     mid,
+			plain:  plain,
+			seqs:   []uint64{seq},
+			sentAt: time.Now(),
+		}
+		s.seqToMsg[seq] = mid
+		s.inflightM.Unlock()
+	}
+
+	s.packetsSent.Add(1)
+	s.bytesSent.Add(uint64(len(wire)))
+
+	select {
+	case s.sendCh <- queuedPacket{seq: seq, wire: wire, requiresAck: requiresAck}:
+		return nil
+	case <-s.closedCh:
+		return ErrSessionClosed
+	}
+}
+
+func (s *Session) ackSeq(seq uint64) {
+	s.inflightM.Lock()
+	defer s.inflightM.Unlock()
+	mid, ok := s.seqToMsg[seq]
+	if !ok {
+		return
+	}
+	pkt, exists := s.inflight[mid]
+	if exists {
+		for _, sq := range pkt.seqs {
+			delete(s.seqToMsg, sq)
+		}
+		delete(s.inflight, mid)
+	} else {
+		delete(s.seqToMsg, seq)
+	}
+}
+
+func (s *Session) retransmitLoop() {
+	ticker := time.NewTicker(retransmitEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.closedCh:
+			return
+		case now := <-ticker.C:
+			type resendItem struct {
+				mid   uint64
+				plain []byte
+			}
+			var toResend []resendItem
+			s.inflightM.Lock()
+			for mid, pkt := range s.inflight {
+				if now.Sub(pkt.sentAt) >= retransmitRTO {
+					if pkt.retries >= maxRetransmits {
+						for _, sq := range pkt.seqs {
+							delete(s.seqToMsg, sq)
+						}
+						delete(s.inflight, mid)
+						continue
+					}
+					pkt.retries++
+					pkt.sentAt = now
+					toResend = append(toResend, resendItem{mid: mid, plain: pkt.plain})
+				}
+			}
+			s.inflightM.Unlock()
+
+			for _, item := range toResend {
+				// Re-seal with a brand-new Seq/Nonce (QUIC-style): defeats DPI retransmission fingerprinting
+				// and never falls behind the peer's anti-replay sliding window.
+				freshWire, freshSeq, err := s.cipher.SealPacket(0x01, item.plain)
+				if err != nil {
+					continue
+				}
+				s.inflightM.Lock()
+				if pkt, ok := s.inflight[item.mid]; ok {
+					pkt.seqs = append(pkt.seqs, freshSeq)
+					s.seqToMsg[freshSeq] = item.mid
+				}
+				s.inflightM.Unlock()
+
+				s.retransmits.Add(1)
+				s.packetsSent.Add(1)
+				s.bytesSent.Add(uint64(len(freshWire)))
+				select {
+				case s.sendCh <- queuedPacket{seq: freshSeq, wire: freshWire, requiresAck: true}:
+				case <-s.closedCh:
+					return
+				default:
+				}
+			}
+		}
+	}
+}
+
+// HasPendingOutbound reports whether there are packets ready to be drained by a carrier.
+func (s *Session) HasPendingOutbound() bool {
+	return len(s.sendCh) > 0
+}
+
+// PopOutboundBatch pulls one or more sealed wire packets up to maxBytes for a carrier transport.
+func (s *Session) PopOutboundBatch(ctx context.Context, maxBytes int, wait time.Duration) ([][]byte, error) {
+	if maxBytes < 256 {
+		maxBytes = 256
+	}
+	var batch [][]byte
+	total := 0
+
+	// Wait for the first packet up to wait duration.
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-s.closedCh:
+		return nil, ErrSessionClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case pkt := <-s.sendCh:
+		batch = append(batch, pkt.wire)
+		total += len(pkt.wire)
+	case <-timer.C:
+		return nil, nil
+	}
+
+	// Greedily collect additional queued packets that fit inside the carrier's Sub-16KB budget.
+	for total < maxBytes {
+		select {
+		case pkt := <-s.sendCh:
+			if total+len(pkt.wire) > maxBytes {
+				// Put back? Instead, keep a single lookahead or accept slightly over only if empty.
+				// Re-enqueue non-blocking to preserve strict carrier byte cap!
+				select {
+				case s.sendCh <- pkt:
+				default:
+				}
+				return batch, nil
+			}
+			batch = append(batch, pkt.wire)
+			total += len(pkt.wire)
+		default:
+			return batch, nil
+		}
+	}
+	return batch, nil
+}
+
+// IngestWirePacket authenticates, decrypts, and dispatches an incoming wire packet from ANY carrier.
+func (s *Session) IngestWirePacket(wire []byte) error {
+	plain, seq, _, flags, err := s.cipher.OpenPacket(wire)
+	if err != nil {
+		if errors.Is(err, mcrypto.ErrReplayDetected) {
+			// Duplicate from retransmission or multi-carrier overlap: ACK again and ignore cleanly.
+			_ = s.enqueueFrames(false, Frame{Type: FrameAck, SeqOrOffset: seq})
+			return nil
+		}
+		return err
+	}
+
+	s.packetsRecv.Add(1)
+	s.bytesRecv.Add(uint64(len(wire)))
+
+	frames, err := UnmarshalFrames(plain)
+	if err != nil {
+		return err
+	}
+
+	if flags&0x01 != 0 {
+		// Acknowledge reliable packet (fire-and-forget ACK frame).
+		_ = s.enqueueFrames(false, Frame{Type: FrameAck, SeqOrOffset: seq})
+	}
+
+	for _, f := range frames {
+		switch f.Type {
+		case FrameAck:
+			s.ackSeq(f.SeqOrOffset)
+
+		case FrameChaff:
+			// Cover traffic / dynamic padding — silently discarded after AEAD verification.
+
+		case FrameMorphUpdate:
+			pol, pErr := shaper.UnmarshalPolicy(f.Payload)
+			if pErr == nil {
+				s.UpdatePolicy(pol)
+				s.policyUpdates.Add(1)
+				if s.OnPolicyUpdate != nil {
+					s.OnPolicyUpdate(pol)
+				}
+			}
+
+		case FrameRekey:
+			// CipherState already ratcheted seamlessly upon opening Epoch+1 packets; refresh codec key.
+			s.refreshCodec()
+
+		case FramePing:
+			_ = s.enqueueFrames(false, Frame{Type: FramePong, SeqOrOffset: f.SeqOrOffset})
+
+		case FramePong:
+			// RTT telemetry hook.
+
+		case FrameDatagram:
+			if s.OnDatagram != nil {
+				target, data, dErr := DecodeDatagramPayload(f.Payload)
+				if dErr == nil {
+					s.OnDatagram(target, data)
+				}
+			}
+
+		case FrameStreamOpen:
+			target := string(f.Payload)
+			st := s.getOrCreateStream(f.StreamID, target, true)
+			_ = s.enqueueFrames(true, Frame{Type: FrameStreamOpenOK, StreamID: f.StreamID})
+			if st != nil {
+				select {
+				case s.acceptCh <- st:
+				case <-s.closedCh:
+				}
+			}
+
+		case FrameStreamOpenOK:
+			s.streamMu.Lock()
+			st := s.streams[f.StreamID]
+			s.streamMu.Unlock()
+			if st != nil {
+				st.markOpened(nil)
+			}
+
+		case FrameStreamOpenErr:
+			s.streamMu.Lock()
+			st := s.streams[f.StreamID]
+			delete(s.streams, f.StreamID)
+			s.streamMu.Unlock()
+			if st != nil {
+				st.markOpened(errors.New(string(f.Payload)))
+				st.forceClose()
+			}
+
+		case FrameStreamData:
+			s.streamMu.Lock()
+			st := s.streams[f.StreamID]
+			s.streamMu.Unlock()
+			if st != nil {
+				st.deliver(f.SeqOrOffset, f.Payload)
+			}
+
+		case FrameStreamClose:
+			s.streamMu.Lock()
+			st := s.streams[f.StreamID]
+			s.streamMu.Unlock()
+			if st != nil {
+				st.deliverEOF(f.SeqOrOffset)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) getOrCreateStream(id uint32, target string, remoteInitiated bool) *Stream {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if _, exists := s.streams[id]; exists {
+		return nil // Duplicate Open from retransmit; already accepted.
+	}
+	st := newStream(s, id, target, remoteInitiated)
+	s.streams[id] = st
+	return st
+}
+
+// OpenStream opens a multiplexed reliable stream inside the SCL session to targetAddr ("host:port").
+func (s *Session) OpenStream(ctx context.Context, targetAddr string) (*Stream, error) {
+	s.streamMu.Lock()
+	id := s.nextStreamID
+	s.nextStreamID += 2
+	st := newStream(s, id, targetAddr, false)
+	s.streams[id] = st
+	s.streamMu.Unlock()
+
+	if err := s.enqueueFrames(true, Frame{
+		Type:     FrameStreamOpen,
+		StreamID: id,
+		Payload:  []byte(targetAddr),
+	}); err != nil {
+		s.removeStream(id)
+		return nil, err
+	}
+
+	select {
+	case err := <-st.openDone:
+		if err != nil {
+			s.removeStream(id)
+			return nil, err
+		}
+		return st, nil
+	case <-ctx.Done():
+		s.removeStream(id)
+		return nil, ctx.Err()
+	case <-s.closedCh:
+		s.removeStream(id)
+		return nil, ErrSessionClosed
+	}
+}
+
+// AcceptStream waits for the next peer-initiated stream (used by the MIRAGE server gateway).
+func (s *Session) AcceptStream(ctx context.Context) (*Stream, error) {
+	select {
+	case st := <-s.acceptCh:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.closedCh:
+		return nil, ErrSessionClosed
+	}
+}
+
+func (s *Session) removeStream(id uint32) {
+	s.streamMu.Lock()
+	delete(s.streams, id)
+	s.streamMu.Unlock()
+}
+
+// Stream is a reliable, byte-ordered, socket-independent full-duplex stream multiplexed over SCL.
+type Stream struct {
+	session *Session
+	ID      uint32
+	Target  string
+
+	openOnce sync.Once
+	openDone chan error
+
+	writeMu     sync.Mutex
+	writeOffset uint64
+	writeClosed bool
+
+	readMu      sync.Mutex
+	readCond    *sync.Cond
+	readOffset  uint64
+	pending     map[uint64][]byte // Out-of-order byte-offset reorder buffer
+	readyBuf    []byte
+	eofReceived bool
+	eofOffset   uint64
+	closed      bool
+}
+
+func newStream(s *Session, id uint32, target string, opened bool) *Stream {
+	st := &Stream{
+		session:  s,
+		ID:       id,
+		Target:   target,
+		openDone: make(chan error, 1),
+		pending:  make(map[uint64][]byte),
+	}
+	st.readCond = sync.NewCond(&st.readMu)
+	if opened {
+		st.markOpened(nil)
+	}
+	return st
+}
+
+func (st *Stream) markOpened(err error) {
+	st.openOnce.Do(func() {
+		st.openDone <- err
+		close(st.openDone)
+	})
+}
+
+func (st *Stream) deliver(offset uint64, data []byte) {
+	st.readMu.Lock()
+	defer st.readMu.Unlock()
+	if st.closed || len(data) == 0 {
+		return
+	}
+	// Discard already-consumed overlapping prefix (handles duplicate retransmissions cleanly).
+	if offset+uint64(len(data)) <= st.readOffset {
+		return
+	}
+	if offset < st.readOffset {
+		skip := st.readOffset - offset
+		data = data[skip:]
+		offset = st.readOffset
+	}
+	if _, dup := st.pending[offset]; !dup {
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		st.pending[offset] = cp
+	}
+	// Drain contiguous segments into readyBuf.
+	for {
+		chunk, ok := st.pending[st.readOffset]
+		if !ok {
+			break
+		}
+		delete(st.pending, st.readOffset)
+		st.readyBuf = append(st.readyBuf, chunk...)
+		st.readOffset += uint64(len(chunk))
+	}
+	st.readCond.Broadcast()
+}
+
+func (st *Stream) deliverEOF(eofOff uint64) {
+	st.readMu.Lock()
+	st.eofReceived = true
+	st.eofOffset = eofOff
+	st.readCond.Broadcast()
+	st.readMu.Unlock()
+}
+
+func (st *Stream) forceClose() {
+	st.readMu.Lock()
+	st.closed = true
+	st.readCond.Broadcast()
+	st.readMu.Unlock()
+}
+
+// Read implements io.Reader with strict byte ordering across ephemeral carrier handovers.
+func (st *Stream) Read(p []byte) (int, error) {
+	st.readMu.Lock()
+	defer st.readMu.Unlock()
+	for len(st.readyBuf) == 0 {
+		if st.closed {
+			return 0, io.EOF
+		}
+		if st.eofReceived && st.readOffset >= st.eofOffset {
+			return 0, io.EOF
+		}
+		st.readCond.Wait()
+	}
+	n := copy(p, st.readyBuf)
+	st.readyBuf = st.readyBuf[n:]
+	return n, nil
+}
+
+// Write implements io.Writer, slicing payloads through the dynamic anti-TLS-in-TLS shaper.
+func (st *Stream) Write(p []byte) (int, error) {
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	if st.writeClosed {
+		return 0, ErrStreamClosed
+	}
+
+	written := 0
+	for len(p) > 0 {
+		step := len(p)
+		if step > MaxChunkPayload {
+			step = MaxChunkPayload
+		}
+		piece := p[:step]
+		p = p[step:]
+
+		pktIdx := int(st.session.packetCounter.Add(1) - 1)
+		shaped := st.session.shaper.Shape(pktIdx, piece)
+		for _, ch := range shaped {
+			if ch.Delay > 0 {
+				time.Sleep(ch.Delay)
+			}
+			frames := []Frame{{
+				Type:        FrameStreamData,
+				StreamID:    st.ID,
+				SeqOrOffset: st.writeOffset,
+				Payload:     ch.Payload,
+			}}
+			if ch.ChaffLen > 0 {
+				chaff := make([]byte, ch.ChaffLen)
+				_, _ = rand.Read(chaff)
+				frames = append(frames, Frame{
+					Type:    FrameChaff,
+					Payload: chaff,
+				})
+			}
+			if err := st.session.enqueueFrames(true, frames...); err != nil {
+				return written, err
+			}
+			st.writeOffset += uint64(len(ch.Payload))
+			written += len(ch.Payload)
+		}
+	}
+	return written, nil
+}
+
+// CloseWrite sends an ordered FIN for the write half while still allowing reads.
+func (st *Stream) CloseWrite() error {
+	st.writeMu.Lock()
+	if st.writeClosed {
+		st.writeMu.Unlock()
+		return nil
+	}
+	st.writeClosed = true
+	off := st.writeOffset
+	st.writeMu.Unlock()
+
+	return st.session.enqueueFrames(true, Frame{
+		Type:        FrameStreamClose,
+		StreamID:    st.ID,
+		SeqOrOffset: off,
+	})
+}
+
+func (st *Stream) Close() error {
+	_ = st.CloseWrite()
+	st.forceClose()
+	st.session.removeStream(st.ID)
+	return nil
+}

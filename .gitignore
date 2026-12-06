@@ -1,0 +1,21 @@
+# Binaries
+/mirage
+/mirage.exe
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime secrets / local configs
+configs/*.local.json
+*.key
+*.pem

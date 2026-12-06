@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha3"
@@ -16,8 +17,11 @@ import (
 
 const (
 	UserIDSize = 8
-	// UserStealthTokenSize = nonce(16B) + maskedUserID(8B) + HMAC-SHA3-256 tag(16B) = 40B.
+	// UserStealthTokenSize (v3 legacy) = nonce(16B) + maskedUserID(8B) + HMAC-SHA3-256 tag(16B) = 40B.
 	UserStealthTokenSize = stealthNonceSize + UserIDSize + stealthTagSize
+	// SealedUserTokenSize (v4 Zero-Shared-PSK) = ephemeralX25519Pub(32B) + maskedUserID(8B) + HMAC-SHA3-256(userSecret)(16B) = 56B.
+	// Only the server's X25519Priv can unmask UserID; another subscriber with a valid account CANNOT inspect or link other users!
+	SealedUserTokenSize = x25519KeySize + UserIDSize + stealthTagSize
 )
 
 var (
@@ -130,6 +134,22 @@ func (ur *UserRegistry) Count() int {
 	return len(ur.users)
 }
 
+// ExportConfigs returns all users including secrets for atomic disk persistence on the server.
+func (ur *UserRegistry) ExportConfigs() []UserConfig {
+	ur.mu.RLock()
+	defer ur.mu.RUnlock()
+	out := make([]UserConfig, 0, len(ur.users))
+	for _, rec := range ur.users {
+		out = append(out, UserConfig{
+			IDHex:   hex.EncodeToString(rec.ID[:]),
+			Label:   rec.Label,
+			Secret:  base64.StdEncoding.EncodeToString(rec.Secret),
+			Revoked: rec.Revoked,
+		})
+	}
+	return out
+}
+
 // List returns a safe snapshot of all users (without leaking secrets).
 func (ur *UserRegistry) List() []UserRecord {
 	ur.mu.RLock()
@@ -220,7 +240,7 @@ func VerifyUserStealthTokenDetailed(
 
 	baseBucket := now.Unix() / stealthBucketSec
 	matched := 0
-	for delta := int64(-1); delta <= 1; delta++ {
+	for delta := int64(-stealthWindowBuckets); delta <= stealthWindowBuckets; delta++ {
 		b := baseBucket + delta
 		if b < 0 {
 			continue
@@ -252,4 +272,134 @@ func VerifyUserStealthToken(
 ) (uid [UserIDSize]byte, ok bool, revoked bool) {
 	u, valid, _, rev := VerifyUserStealthTokenDetailed(groupPSK, registry, carrierTag, token, now, cache)
 	return u, valid, rev
+}
+
+func sealedUIDMask(shared []byte) [UserIDSize]byte {
+	h := sha3.New256()
+	h.Write([]byte("mirage-v4-sealed-uid|"))
+	h.Write(shared)
+	sum := h.Sum(nil)
+	var out [UserIDSize]byte
+	copy(out[:], sum[:UserIDSize])
+	return out
+}
+
+func computeSealedUserTag(userSecret []byte, carrierTag string, bucket uint64, ephPub []byte, uid [UserIDSize]byte) [stealthTagSize]byte {
+	mac := hmac.New(func() hash.Hash { return sha3.New256() }, userSecret)
+	mac.Write([]byte("mirage-v4-sealed-knock|"))
+	mac.Write([]byte(carrierTag))
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], bucket)
+	mac.Write(b[:])
+	mac.Write(ephPub)
+	mac.Write(uid[:])
+	sum := mac.Sum(nil)
+	var tag [stealthTagSize]byte
+	copy(tag[:], sum[:stealthTagSize])
+	return tag
+}
+
+// GenerateSealedUserToken creates a v4 56-byte Zero-Shared-PSK knock token:
+//
+//	ephemeralX25519Pub(32B) || (UserID ^ KDF(ECDH(e_priv, serverX25519Pub))) || HMAC-SHA3-256(userSecret, ...)[0:16]
+//
+// Even a censor who buys a valid subscription to this server CANNOT unmask other users' IDs or correlate their sessions,
+// because no shared group PSK is needed or distributed to clients!
+func GenerateSealedUserToken(
+	serverX25519Pub []byte,
+	userID [UserIDSize]byte,
+	userSecret []byte,
+	carrierTag string,
+	now time.Time,
+) ([SealedUserTokenSize]byte, error) {
+	var out [SealedUserTokenSize]byte
+	if len(userSecret) < 16 {
+		return out, ErrInvalidPSK
+	}
+	srvPub, err := ecdh.X25519().NewPublicKey(serverX25519Pub)
+	if err != nil {
+		return out, err
+	}
+	ephPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return out, err
+	}
+	shared, err := ephPriv.ECDH(srvPub)
+	if err != nil {
+		return out, err
+	}
+	ephPub := ephPriv.PublicKey().Bytes()
+	mask := sealedUIDMask(shared)
+	var maskedUID [UserIDSize]byte
+	for i := 0; i < UserIDSize; i++ {
+		maskedUID[i] = userID[i] ^ mask[i]
+	}
+
+	bucket := uint64(now.Unix() / stealthBucketSec)
+	tag := computeSealedUserTag(userSecret, carrierTag, bucket, ephPub, userID)
+
+	copy(out[0:x25519KeySize], ephPub)
+	copy(out[x25519KeySize:x25519KeySize+UserIDSize], maskedUID[:])
+	copy(out[x25519KeySize+UserIDSize:], tag[:])
+	return out, nil
+}
+
+// VerifySealedUserTokenDetailed authenticates a 56-byte Zero-Shared-PSK token in O(1) using server's X25519Priv,
+// returning the user's personal Secret so SessionID masking and handshake keys stay completely isolated per user!
+func VerifySealedUserTokenDetailed(
+	serverX25519Priv *ecdh.PrivateKey,
+	registry *UserRegistry,
+	carrierTag string,
+	token []byte,
+	now time.Time,
+	cache *ReplayCache,
+) (uid [UserIDSize]byte, userSecret []byte, ok bool, isReplay bool, revoked bool) {
+	if serverX25519Priv == nil || registry == nil || len(token) != SealedUserTokenSize {
+		return uid, nil, false, false, false
+	}
+	ephPubBytes := token[:x25519KeySize]
+	ephPub, err := ecdh.X25519().NewPublicKey(ephPubBytes)
+	if err != nil {
+		return uid, nil, false, false, false
+	}
+	shared, err := serverX25519Priv.ECDH(ephPub)
+	if err != nil {
+		return uid, nil, false, false, false
+	}
+	mask := sealedUIDMask(shared)
+	for i := 0; i < UserIDSize; i++ {
+		uid[i] = token[x25519KeySize+i] ^ mask[i]
+	}
+
+	rec, exists := registry.Get(uid)
+	if !exists {
+		return uid, nil, false, false, false
+	}
+	if rec.Revoked {
+		return uid, nil, false, false, true
+	}
+
+	gotTag := token[x25519KeySize+UserIDSize:]
+	baseBucket := now.Unix() / stealthBucketSec
+	matched := 0
+	for delta := int64(-stealthWindowBuckets); delta <= stealthWindowBuckets; delta++ {
+		b := baseBucket + delta
+		if b < 0 {
+			continue
+		}
+		expected := computeSealedUserTag(rec.Secret, carrierTag, uint64(b), ephPubBytes, uid)
+		matched |= subtle.ConstantTimeCompare(gotTag, expected[:])
+	}
+	if matched != 1 {
+		return uid, nil, false, false, false
+	}
+	if cache != nil {
+		sum := sha3.Sum256(ephPubBytes)
+		var rKey [stealthNonceSize]byte
+		copy(rKey[:], sum[:stealthNonceSize])
+		if !cache.CheckAndAdd(rKey, now) {
+			return uid, nil, false, true, false
+		}
+	}
+	return uid, append([]byte(nil), rec.Secret...), true, false, false
 }

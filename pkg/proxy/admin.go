@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -113,10 +115,15 @@ func (s *Server) handleAdminAddUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"add failed"}`, http.StatusInternalServerError)
 		return
 	}
+	persisted, pErr := s.persistUsers()
+	if pErr != nil {
+		s.Logger.Printf("[mirage-admin] WARNING: user added in memory but disk persist failed: %v", pErr)
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"id_hex": hex.EncodeToString(rec.ID[:]),
-		"label":  rec.Label,
-		"secret": base64.StdEncoding.EncodeToString(rec.Secret),
+		"id_hex":    hex.EncodeToString(rec.ID[:]),
+		"label":     rec.Label,
+		"secret":    base64.StdEncoding.EncodeToString(rec.Secret),
+		"persisted": persisted,
 	})
 }
 
@@ -140,11 +147,90 @@ func (s *Server) handleAdminRevokeUser(w http.ResponseWriter, r *http.Request) {
 	var uid [mcrypto.UserIDSize]byte
 	copy(uid[:], raw)
 	killed := s.Store.RevokeUser(uid)
-	s.Logger.Printf("[mirage-admin] runtime revoked user %x (killed %d active sessions, zero server downtime)", uid, killed)
+	persisted, pErr := s.persistUsers()
+	if pErr != nil {
+		s.Logger.Printf("[mirage-admin] WARNING: user revoked in memory but disk persist failed: %v", pErr)
+	}
+	s.Logger.Printf("[mirage-admin] runtime revoked user %x (killed %d active sessions, persisted=%v)", uid, killed, persisted)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"revoked_id_hex":  req.IDHex,
 		"killed_sessions": killed,
+		"persisted":       persisted,
 	})
+}
+
+// persistUsers atomically writes the current UserRegistry snapshot to UsersFile (or ConfigPath)
+// via temp-file + Sync + 0600 + Rename so runtime add/revoke survives server restarts (D5)!
+func (s *Server) persistUsers() (bool, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	if s.Store.Users == nil {
+		return false, nil
+	}
+	users := s.Store.Users.ExportConfigs()
+
+	if s.Config.UsersFile != "" {
+		data, err := json.MarshalIndent(users, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		if err := atomicWriteFile0600(s.Config.UsersFile, data); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if s.Config.ConfigPath != "" {
+		cfgCopy := s.Config
+		if raw, err := os.ReadFile(s.Config.ConfigPath); err == nil {
+			_ = json.Unmarshal(raw, &cfgCopy)
+		}
+		cfgCopy.Users = users
+		data, err := json.MarshalIndent(cfgCopy, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		if err := atomicWriteFile0600(s.Config.ConfigPath, data); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func atomicWriteFile0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".mirage-persist-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0600)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Server) handleAdminSentinel(w http.ResponseWriter, r *http.Request) {

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,28 +240,27 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				if reqBytes > 131072 {
 					reqBytes = 131072
 				}
-				// Generate randomized IND-CPA printable ASCII via the session PSK entropy codec
-				// so the wire body is indistinguishable from normal MIRAGE payloads!
+				// Generate randomized IND-CPA printable ASCII via the user's isolated AuthKey entropy codec!
 				rawNeeded := (reqBytes * 3) / 4
 				if rawNeeded < 64 {
 					rawNeeded = 64
 				}
 				rawRnd := make([]byte, rawNeeded)
 				_, _ = rand.Read(rawRnd)
-				fill := entropy.NewCodec(s.Store.Identity.PSK).Encode(entropy.ModeBalanced, rawRnd)
+				fill := entropy.NewCodec(auth.AuthKey).Encode(entropy.ModeBalanced, rawRnd)
 				if len(fill) > reqBytes {
 					fill = fill[:reqBytes]
 				}
-				s.writeHTTP200(conn, fill, false, false)
+				s.writeHTTP200(conn, fill, false, false, 0)
 			} else {
 				// Uplink calibration: normal JSON ack identical to regular uplink requests.
-				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, false)
+				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, false, 0)
 			}
 			_ = conn.Close()
 			return
 
-		case 'h': // 1-RTT PQ Hybrid Handshake
-			hsCodec := entropy.NewCodec(s.Store.Identity.PSK)
+		case 'h': // 1-RTT PQ Hybrid Handshake (bound to isolated AuthKey in multi-user mode!)
+			hsCodec := entropy.NewCodec(auth.AuthKey)
 			initWire, decErr := hsCodec.Decode(entMode, body)
 			if decErr != nil {
 				s.ActiveProbesBlocked.Add(1)
@@ -268,7 +268,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 			polBytes, _ := s.Store.DefaultPolicy.Marshal()
-			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
+			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshakeWithAuth(s.Store.Identity, auth.AuthKey, initWire, polBytes)
 			if hsErr != nil {
 				s.ActiveProbesBlocked.Add(1)
 				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
@@ -282,19 +282,26 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 			s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
 
 			respBody := hsCodec.Encode(entMode, acceptWire)
-			s.writeHTTP200(conn, respBody, false, false)
+			s.writeHTTP200(conn, respBody, false, false, 0)
 			_ = conn.Close()
 			return
 
 		case 'd', 'u', 'p':
-			sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
-			if !s.Store.OwnsSession(sid, auth) {
-				s.ActiveProbesBlocked.Add(1)
-				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
-				return
-			}
+			sid := MaskSessionID(auth.AuthKey, token, maskedSID)
 			sess := s.Store.Get(sid)
 			if sess == nil {
+				// SECURITY (D1): auth.Allowed is ALREADY cryptographically verified above!
+				// Unauthenticated probes NEVER reach this line (they hit SilentMirror).
+				// Tell the legitimate client to transparently re-handshake (idle TTL expiry, server restart,
+				// or migration to an independent backup server)!
+				s.writeHTTPReauth(conn, keepAlive)
+				if !keepAlive {
+					_ = conn.Close()
+					return
+				}
+				continue
+			}
+			if !s.Store.OwnsSession(sid, auth) {
 				s.ActiveProbesBlocked.Add(1)
 				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 				return
@@ -314,7 +321,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 			}
 
 			if reqType == 'u' {
-				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, keepAlive)
+				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, keepAlive, 0)
 				if !keepAlive {
 					_ = conn.Close()
 					return
@@ -337,14 +344,16 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				// Long-poll gently (up to 600ms) so idle/low-rate streams need very few HTTP requests!
 				waitDur = 600 * time.Millisecond
 			}
+			holdStart := time.Now()
 			batch, _ := sess.PopOutboundBatch(ctx, maxRawDown, waitDur)
+			holdMs := time.Since(holdStart).Milliseconds()
 			var respBody []byte
 			if len(batch) > 0 {
 				respBody = sess.Codec().Encode(entMode, PackBatch(batch))
 			} else {
 				respBody = []byte(`{"status":"idle"}`)
 			}
-			s.writeHTTP200(conn, respBody, sess.HasPendingOutbound(), keepAlive)
+			s.writeHTTP200(conn, respBody, sess.HasPendingOutbound(), keepAlive, holdMs)
 			if !keepAlive {
 				_ = conn.Close()
 				return
@@ -358,7 +367,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool, keepAlive bool) {
+func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool, keepAlive bool, serverHoldMs int64) {
 	etagPrefix := "e"
 	if hasMore {
 		etagPrefix = "m"
@@ -370,9 +379,10 @@ func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	resp := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nETag: \"%s-%x\"\r\nConnection: %s\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=%d\r\nETag: \"%s-%x\"\r\nConnection: %s\r\n\r\n",
 		time.Now().UTC().Format(http.TimeFormat),
 		len(body),
+		serverHoldMs,
 		etagPrefix,
 		rnd,
 		connHdr,
@@ -381,6 +391,41 @@ func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool
 	if len(body) > 0 {
 		_, _ = conn.Write(body)
 	}
+}
+
+func (s *Sub16KHTTPServer) writeHTTPReauth(conn net.Conn, keepAlive bool) {
+	body := []byte(`{"status":"reauth"}`)
+	connHdr := "close"
+	if keepAlive {
+		connHdr = "keep-alive"
+	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	resp := fmt.Sprintf(
+		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=0\r\nETag: \"r-%x\"\r\nConnection: %s\r\n\r\n",
+		time.Now().UTC().Format(http.TimeFormat),
+		len(body),
+		rnd,
+		connHdr,
+	)
+	_, _ = conn.Write([]byte(resp))
+	_, _ = conn.Write(body)
+}
+
+func parseServerTimingDurMs(hdr string) int64 {
+	idx := strings.Index(hdr, "dur=")
+	if idx < 0 {
+		return 0
+	}
+	rest := hdr[idx+4:]
+	if end := strings.IndexAny(rest, ";, "); end >= 0 {
+		rest = rest[:end]
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
 }
 
 // DialFunc allows plugging in custom dialers such as browser uTLS (HelloChrome_Auto / HelloFirefox_Auto).
@@ -401,12 +446,16 @@ type Sub16KHTTPClient struct {
 	CarrierTag       string
 	SplitPoints      []int
 	Circular         *desync.AutoCircular
-	Sampler          *shaper.CDNTrafficSampler
-	SafeUplinkBudget int
-	ClientASN        uint32
-	ProbeConfig      *probe.Config // Optional custom probe config (defaults to probe.DefaultConfig())
+	Sampler           *shaper.CDNTrafficSampler
+	SafeUplinkBudget  int
+	MaxPacketsPerConn int // Rotate persistent TCP sockets after N estimated packets (2026 packet-count DPI defense; 0=off)
+	ClientASN         uint32
+	ProbeConfig       *probe.Config // Optional custom probe config (defaults to probe.DefaultConfig())
+	ClockSkewForTest  time.Duration // Optional artificial client clock skew for testing D6 auto-sync
+	OnSessionExpired  func(expired *session.Session)
 
-	evade16KB atomic.Bool
+	clockOffset atomic.Int64 // Learned (serverTime - localTime) offset in nanoseconds from HTTP Date header
+	evade16KB   atomic.Bool
 
 	// Real-time transport telemetry (used by real ASNOracle reporting — no fake constants!)
 	CarriersOpened    atomic.Uint64
@@ -433,6 +482,30 @@ func (c *Sub16KHTTPClient) currentEndpoint() (string, string) {
 	c.addrMu.RLock()
 	defer c.addrMu.RUnlock()
 	return c.ServerAddr, c.DecoyHost
+}
+
+func (c *Sub16KHTTPClient) rawNow() time.Time {
+	return time.Now().Add(c.ClockSkewForTest)
+}
+
+func (c *Sub16KHTTPClient) now() time.Time {
+	return c.rawNow().Add(time.Duration(c.clockOffset.Load()))
+}
+
+func (c *Sub16KHTTPClient) maybeSyncClock(dateHdr string) bool {
+	if dateHdr == "" {
+		return false
+	}
+	srvTime, err := http.ParseTime(dateHdr)
+	if err != nil {
+		return false
+	}
+	diff := srvTime.Sub(c.now())
+	if diff > 90*time.Second || diff < -90*time.Second {
+		c.clockOffset.Store(int64(srvTime.Sub(c.rawNow())))
+		return true
+	}
+	return false
 }
 
 func NewSub16KHTTPClient(serverAddr, decoyHost string, pub *mcrypto.PublicBundle, circular *desync.AutoCircular) *Sub16KHTTPClient {
@@ -470,7 +543,7 @@ func (c *Sub16KHTTPClient) dial(ctx context.Context, addr string) (net.Conn, err
 	if c.CustomDial != nil {
 		return c.CustomDial(ctx, addr)
 	}
-	d := &net.Dialer{Timeout: 5 * time.Second}
+	d := &net.Dialer{Timeout: 8 * time.Second}
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -563,7 +636,7 @@ func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, 
 		hardDeadline: time.Now().Add(maxTrialTime),
 	}
 
-	token, err := c.Pub.GenerateKnockToken(c.CarrierTag, time.Now())
+	token, err := c.Pub.GenerateKnockToken(c.CarrierTag, c.now())
 	if err != nil {
 		return false
 	}
@@ -594,7 +667,7 @@ func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, 
 		}
 		rawRnd := make([]byte, rawNeeded)
 		_, _ = rand.Read(rawRnd)
-		payload := entropy.NewCodec(c.Pub.PSK).Encode(entropy.ModeBalanced, rawRnd)
+		payload := entropy.NewCodec(c.Pub.AuthKey()).Encode(entropy.ModeBalanced, rawRnd)
 		if len(payload) > sizeBytes {
 			payload = payload[:sizeBytes]
 		}
@@ -683,13 +756,20 @@ func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, err
 			entMode = entropy.ModeBalanced
 		}
 	}
-	hsCodec := entropy.NewCodec(c.Pub.PSK)
+	hsCodec := entropy.NewCodec(c.Pub.AuthKey())
 	encodedInit := hsCodec.Encode(entMode, initWire)
 
 	srvAddr, _ := c.currentEndpoint()
-	respBody, _, _, err := c.doSingleRequest(ctx, srvAddr, 'h', sid, entMode, 6000, encodedInit)
+	respBody, _, _, statusCode, dateHdr, _, err := c.doSingleRequestFull(ctx, srvAddr, 'h', sid, entMode, 6000, encodedInit)
+	if err == nil && statusCode != http.StatusOK && c.maybeSyncClock(dateHdr) {
+		// D6: Client clock was skewed > 90s; synced from standard nginx Date header -> retry Handshake automatically!
+		respBody, _, _, statusCode, _, _, err = c.doSingleRequestFull(ctx, srvAddr, 'h', sid, entMode, 6000, encodedInit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("handshake HTTP carrier: %w", err)
+	}
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("handshake rejected (HTTP %d)", statusCode)
 	}
 	acceptWire, err := hsCodec.Decode(entMode, respBody)
 	if err != nil {
@@ -730,6 +810,7 @@ type persistentConn struct {
 	conn       net.Conn
 	br         *bufio.Reader
 	totalBytes int
+	estPackets int
 	openedAt   time.Time
 }
 
@@ -875,6 +956,7 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		var respBody []byte
 		var hasMore bool
 		var wireBytes int
+		var holdMs int64
 		reqStart := time.Now()
 		srvAddr, _ := c.currentEndpoint()
 		if evade {
@@ -882,9 +964,24 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 				keepConn.close()
 				keepConn = nil
 			}
-			respBody, hasMore, wireBytes, err = c.doSingleRequest(ctx, srvAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+			var status int
+			respBody, hasMore, wireBytes, status, _, holdMs, err = c.doSingleRequestFull(ctx, srvAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+			if err == nil && status != http.StatusOK {
+				err = fmt.Errorf("unexpected HTTP status %d", status)
+			}
 		} else {
-			respBody, hasMore, wireBytes, keepConn, err = c.doKeepAliveRequest(ctx, keepConn, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+			respBody, hasMore, wireBytes, holdMs, keepConn, err = c.doKeepAliveRequest(ctx, keepConn, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+		}
+
+		if errors.Is(err, ErrSessionExpired) {
+			if keepConn != nil {
+				keepConn.close()
+				keepConn = nil
+			}
+			if c.OnSessionExpired != nil {
+				go c.OnSessionExpired(sess)
+			}
+			return
 		}
 
 		if err != nil {
@@ -911,11 +1008,14 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		}
 
 		c.SuccessRequests.Add(1)
-		rtt := time.Since(reqStart).Milliseconds()
-		if rtt < 1 {
-			rtt = 1
+		// D7: Subtract server-reported long-poll hold time (Server-Timing: app;dur=X) to measure TRUE network RTT!
+		netRTT := time.Since(reqStart).Milliseconds() - holdMs
+		if netRTT < 1 {
+			netRTT = 1
 		}
-		c.LastRTTMs.Store(rtt)
+		if reqType != 'p' || holdMs > 0 {
+			c.LastRTTMs.Store(netRTT)
+		}
 
 		if c.Circular != nil {
 			c.Circular.ReportSuccess()
@@ -961,11 +1061,11 @@ func (c *Sub16KHTTPClient) buildHTTPRequest(
 	body []byte,
 	keepAlive bool,
 ) (method string, rawReq []byte, err error) {
-	token, err := c.Pub.GenerateKnockToken(c.CarrierTag, time.Now())
+	token, err := c.Pub.GenerateKnockToken(c.CarrierTag, c.now())
 	if err != nil {
 		return "", nil, err
 	}
-	maskedSID := MaskSessionID(c.Pub.PSK, token, sid)
+	maskedSID := MaskSessionID(c.Pub.AuthKey(), token, sid)
 	ga := base64.RawURLEncoding.EncodeToString(token)
 	gid := encodeGID(maskedSID, reqType, entMode, maxDownWire)
 
@@ -1006,16 +1106,35 @@ func (c *Sub16KHTTPClient) doSingleRequest(
 	maxDownWire uint16,
 	body []byte,
 ) (respBody []byte, hasMore bool, totalWire int, err error) {
+	rBody, more, wire, status, _, _, reqErr := c.doSingleRequestFull(ctx, addr, reqType, sid, entMode, maxDownWire, body)
+	if reqErr != nil {
+		return nil, false, wire, reqErr
+	}
+	if status != http.StatusOK {
+		return rBody, false, wire, fmt.Errorf("unexpected HTTP status %d", status)
+	}
+	return rBody, more, wire, nil
+}
+
+func (c *Sub16KHTTPClient) doSingleRequestFull(
+	ctx context.Context,
+	addr string,
+	reqType byte,
+	sid [mcrypto.SessionIDSize]byte,
+	entMode entropy.Mode,
+	maxDownWire uint16,
+	body []byte,
+) (respBody []byte, hasMore bool, totalWire int, statusCode int, dateHdr string, holdMs int64, err error) {
 	conn, err := c.dial(ctx, addr)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, 0, "", 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, false)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, 0, "", 0, err
 	}
 
 	var written int
@@ -1025,26 +1144,30 @@ func (c *Sub16KHTTPClient) doSingleRequest(
 		written, err = conn.Write(rawReq)
 	}
 	if err != nil {
-		return nil, false, written, err
+		return nil, false, written, 0, "", 0, err
 	}
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: method})
 	if err != nil {
-		return nil, false, written, err
+		return nil, false, written, 0, "", 0, err
 	}
 	defer resp.Body.Close()
 	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
-		return nil, false, written + len(rBody), err
+		return nil, false, written + len(rBody), resp.StatusCode, resp.Header.Get("Date"), 0, err
 	}
 
 	totalWire = written + 220 + len(rBody)
 	c.recordSocketBytes(totalWire, true)
 
 	etag := resp.Header.Get("ETag")
+	holdMs = parseServerTimingDurMs(resp.Header.Get("Server-Timing"))
+	if strings.HasPrefix(etag, `"r-`) || bytes.Equal(rBody, []byte(`{"status":"reauth"}`)) {
+		return rBody, false, totalWire, resp.StatusCode, resp.Header.Get("Date"), holdMs, ErrSessionExpired
+	}
 	hasMore = strings.HasPrefix(etag, `"m-`)
-	return rBody, hasMore, totalWire, nil
+	return rBody, hasMore, totalWire, resp.StatusCode, resp.Header.Get("Date"), holdMs, nil
 }
 
 func (c *Sub16KHTTPClient) doKeepAliveRequest(
@@ -1055,16 +1178,17 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 	entMode entropy.Mode,
 	maxDownWire uint16,
 	body []byte,
-) (respBody []byte, hasMore bool, sockBytes int, nextPC *persistentConn, err error) {
+) (respBody []byte, hasMore bool, sockBytes int, holdMs int64, nextPC *persistentConn, err error) {
 	newSocket := false
 	srvAddr, _ := c.currentEndpoint()
-	if pc == nil || pc.conn == nil || pc.addr != srvAddr || pc.totalBytes >= keepAliveCap || time.Since(pc.openedAt) > 45*time.Second {
+	pktCapHit := c.MaxPacketsPerConn > 0 && pc != nil && pc.estPackets >= c.MaxPacketsPerConn
+	if pc == nil || pc.conn == nil || pc.addr != srvAddr || pc.totalBytes >= keepAliveCap || pktCapHit || time.Since(pc.openedAt) > 45*time.Second {
 		if pc != nil {
 			pc.close()
 		}
 		conn, dErr := c.dial(ctx, srvAddr)
 		if dErr != nil {
-			return nil, false, 0, nil, dErr
+			return nil, false, 0, 0, nil, dErr
 		}
 		pc = &persistentConn{
 			addr:     srvAddr,
@@ -1075,45 +1199,54 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 		newSocket = true
 	}
 
-	// Short read deadline (2.5s) detects 16KB silent blackhole stalls rapidly so AutoCircular switches to Sub-16KB!
-	_ = pc.conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+	// 6s read deadline tolerates real mobile LTE jitter while still detecting 16KB blackhole stalls!
+	_ = pc.conn.SetDeadline(time.Now().Add(6000 * time.Millisecond))
 
 	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, true)
 	if err != nil {
 		pc.close()
-		return nil, false, pc.totalBytes, nil, err
+		return nil, false, pc.totalBytes, 0, nil, err
 	}
 	written, err := pc.conn.Write(rawReq)
 	pc.totalBytes += written
+	pc.estPackets += (written + 1399) / 1400
 	if err != nil {
 		tot := pc.totalBytes
 		pc.close()
-		return nil, false, tot, nil, err
+		return nil, false, tot, 0, nil, err
 	}
 
 	resp, err := http.ReadResponse(pc.br, &http.Request{Method: method})
 	if err != nil {
 		tot := pc.totalBytes
 		pc.close()
-		return nil, false, tot, nil, err
+		return nil, false, tot, 0, nil, err
 	}
 	rBody, rErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	_ = resp.Body.Close()
 	pc.totalBytes += 220 + len(rBody)
+	pc.estPackets += (220 + len(rBody) + 1399) / 1400
 	if rErr != nil {
 		tot := pc.totalBytes
 		pc.close()
-		return nil, false, tot, nil, rErr
+		return nil, false, tot, 0, nil, rErr
 	}
 
 	c.recordSocketBytes(pc.totalBytes, newSocket)
+	etag := resp.Header.Get("ETag")
+	holdMs = parseServerTimingDurMs(resp.Header.Get("Server-Timing"))
+	if strings.HasPrefix(etag, `"r-`) || bytes.Equal(rBody, []byte(`{"status":"reauth"}`)) {
+		tot := pc.totalBytes
+		pc.close()
+		return rBody, false, tot, holdMs, nil, ErrSessionExpired
+	}
 	if resp.Close {
 		tot := pc.totalBytes
 		pc.close()
 		pc = nil
-		return rBody, strings.HasPrefix(resp.Header.Get("ETag"), `"m-`), tot, nil, nil
+		return rBody, strings.HasPrefix(etag, `"m-`), tot, holdMs, nil, nil
 	}
-	return rBody, strings.HasPrefix(resp.Header.Get("ETag"), `"m-`), pc.totalBytes, pc, nil
+	return rBody, strings.HasPrefix(etag, `"m-`), pc.totalBytes, holdMs, pc, nil
 }
 
 // firstWriteSplitConn splits the first outgoing write (e.g. TLS ClientHello) at Zapret-like offsets.

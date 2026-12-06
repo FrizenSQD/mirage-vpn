@@ -27,9 +27,14 @@ func TestStealthTokenAndReplayProtection(t *testing.T) {
 	if VerifyStealthToken(psk, "sub16k-http", tok2[:], now, cache) {
 		t.Fatal("expected mismatched carrier tag to be rejected")
 	}
-	tok3, _ := GenerateStealthToken(psk, "sub16k-http", now.Add(-120*time.Second))
+	// v4.0: ±5 minute native clock-skew tolerance (60s buckets, ±5 buckets).
+	tokSkew, _ := GenerateStealthToken(psk, "sub16k-http", now.Add(-4*time.Minute))
+	if !VerifyStealthToken(psk, "sub16k-http", tokSkew[:], now, cache) {
+		t.Fatal("expected token within ±5m clock skew window to be accepted")
+	}
+	tok3, _ := GenerateStealthToken(psk, "sub16k-http", now.Add(-7*time.Minute))
 	if VerifyStealthToken(psk, "sub16k-http", tok3[:], now, cache) {
-		t.Fatal("expected expired token to be rejected")
+		t.Fatal("expected expired token (>5m skew) to be rejected")
 	}
 
 	// Verify UDP route tags are unlinkable across packets of the same session.

@@ -77,10 +77,17 @@ func buildSTUNBindingDecoy() []byte {
 	return pkt
 }
 
-func dynamicUDPHeader(psk []byte, bucket int64) [4]byte {
+func udpOuterKey(x25519Pub []byte) []byte {
+	h := sha3.New256()
+	h.Write([]byte("mirage-v4-udp-outer|"))
+	h.Write(x25519Pub)
+	return h.Sum(nil)
+}
+
+func dynamicUDPHeader(key []byte, bucket int64) [4]byte {
 	h := sha3.New256()
 	h.Write([]byte("mirage-v2-udp-hdr|"))
-	h.Write(psk)
+	h.Write(key)
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], uint64(bucket))
 	h.Write(b[:])
@@ -90,13 +97,13 @@ func dynamicUDPHeader(psk []byte, bucket int64) [4]byte {
 	return out
 }
 
-func matchDynamicUDPHeader(psk []byte, hdr []byte, now time.Time) bool {
+func matchDynamicUDPHeader(key []byte, hdr []byte, now time.Time) bool {
 	if len(hdr) != 4 {
 		return false
 	}
 	base := now.Unix() / udpHeaderBucketSec
-	for d := int64(-1); d <= 1; d++ {
-		exp := dynamicUDPHeader(psk, base+d)
+	for d := int64(-5); d <= 5; d++ {
+		exp := dynamicUDPHeader(key, base+d)
 		if hdr[0] == exp[0] && hdr[1] == exp[1] && hdr[2] == exp[2] && hdr[3] == exp[3] {
 			return true
 		}
@@ -157,6 +164,7 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 		<-ctx.Done()
 		_ = conn.Close()
 	}()
+	outerKey := udpOuterKey(s.Store.Identity.X25519Priv.PublicKey().Bytes())
 	buf := make([]byte, 65535)
 	for {
 		n, remote, err := conn.ReadFromUDP(buf)
@@ -168,7 +176,7 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 				return err
 			}
 		}
-		pktType, payload, ok := unwrapUDPPacket(s.Store.Identity.PSK, buf[:n], time.Now())
+		pktType, payload, ok := unwrapUDPPacket(outerKey, buf[:n], time.Now())
 		if !ok {
 			s.SilentDropsCount.Add(1)
 			continue
@@ -181,7 +189,7 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 				continue
 			}
 			tokLen := int(payload[0])
-			if (tokLen != mcrypto.StealthTokenSize && tokLen != mcrypto.UserStealthTokenSize) || len(payload) < 1+tokLen+1 {
+			if (tokLen != mcrypto.StealthTokenSize && tokLen != mcrypto.SealedUserTokenSize) || len(payload) < 1+tokLen+1 {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
@@ -192,7 +200,7 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 				continue
 			}
 			polBytes, _ := s.Store.DefaultPolicy.Marshal()
-			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, payload[1+tokLen:], polBytes)
+			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshakeWithAuth(s.Store.Identity, auth.AuthKey, payload[1+tokLen:], polBytes)
 			if hsErr != nil {
 				s.SilentDropsCount.Add(1)
 				continue
@@ -206,17 +214,17 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 			s.peers[sid] = remote
 			s.peerMu.Unlock()
 
-			resp := wrapUDPPacket(s.Store.Identity.PSK, udpTypeAccept, acceptWire)
+			resp := wrapUDPPacket(outerKey, udpTypeAccept, acceptWire)
 			_, _ = conn.WriteToUDP(resp, remote)
 
-			go s.pumpDownlink(ctx, conn, sess)
+			go s.pumpDownlink(ctx, conn, sess, outerKey)
 
 		case udpTypeData:
 			if len(payload) < mcrypto.UDPRouteSize+mcrypto.WireOverhead {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			sid, rErr := mcrypto.UnmaskUDPSessionRoute(s.Store.Identity.PSK, payload[:mcrypto.UDPRouteSize])
+			sid, rErr := mcrypto.UnmaskUDPSessionRoute(outerKey, payload[:mcrypto.UDPRouteSize])
 			if rErr != nil {
 				s.SilentDropsCount.Add(1)
 				continue
@@ -226,15 +234,28 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
+			// SECURITY (D3): NEVER update the downlink peer address before AEAD + anti-replay verification!
+			// A replayed or spoofed UDP packet from an attacker's IP must NOT hijack or sever the victim's session!
+			accepted, isReplay, iErr := sess.IngestWirePacketDetailed(payload[mcrypto.UDPRouteSize:])
+			if iErr != nil || !accepted || isReplay {
+				s.SilentDropsCount.Add(1)
+				continue
+			}
 			s.peerMu.Lock()
 			s.peers[sid] = remote
 			s.peerMu.Unlock()
-			_ = sess.IngestWirePacket(payload[mcrypto.UDPRouteSize:])
 		}
 	}
 }
 
-func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess *session.Session) {
+// PeerAddr returns the current authenticated downlink UDP address for sid (used in security tests).
+func (s *UDPCPSServer) PeerAddr(sid [mcrypto.SessionIDSize]byte) *net.UDPAddr {
+	s.peerMu.RLock()
+	defer s.peerMu.RUnlock()
+	return s.peers[sid]
+}
+
+func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess *session.Session, outerKey []byte) {
 	defer func() {
 		s.peerMu.Lock()
 		delete(s.peers, sess.ID)
@@ -252,7 +273,7 @@ func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess
 			continue
 		}
 		for _, wire := range batch {
-			wrapped := wrapUDPPacket(s.Store.Identity.PSK, udpTypeData, wire)
+			wrapped := wrapUDPPacket(outerKey, udpTypeData, wire)
 			_, _ = conn.WriteToUDP(wrapped, remote)
 		}
 	}
@@ -300,11 +321,12 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 		_ = conn.Close()
 		return nil, nil, err
 	}
+	outerKey := udpOuterKey(c.Pub.X25519Pub)
 	hsPayload := make([]byte, 0, 1+len(tok)+len(initWire))
 	hsPayload = append(hsPayload, byte(len(tok)))
 	hsPayload = append(hsPayload, tok...)
 	hsPayload = append(hsPayload, initWire...)
-	wireInit := wrapUDPPacket(c.Pub.PSK, udpTypeHandshake, hsPayload)
+	wireInit := wrapUDPPacket(outerKey, udpTypeHandshake, hsPayload)
 	if _, err := conn.Write(wireInit); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
@@ -319,7 +341,7 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	pktType, acceptWire, ok := unwrapUDPPacket(c.Pub.PSK, buf[:n], time.Now())
+	pktType, acceptWire, ok := unwrapUDPPacket(outerKey, buf[:n], time.Now())
 	if !ok || pktType != udpTypeAccept {
 		_ = conn.Close()
 		return nil, nil, errors.New("udp-cps invalid accept packet")
@@ -347,14 +369,14 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 				return
 			}
 			for _, wire := range batch {
-				route, rErr := mcrypto.MaskUDPSessionRoute(c.Pub.PSK, sess.ID)
+				route, rErr := mcrypto.MaskUDPSessionRoute(outerKey, sess.ID)
 				if rErr != nil {
 					continue
 				}
 				combined := make([]byte, 0, len(route)+len(wire))
 				combined = append(combined, route[:]...)
 				combined = append(combined, wire...)
-				_, _ = conn.Write(wrapUDPPacket(c.Pub.PSK, udpTypeData, combined))
+				_, _ = conn.Write(wrapUDPPacket(outerKey, udpTypeData, combined))
 			}
 		}
 	}()
@@ -365,7 +387,7 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 			if rErr != nil {
 				return
 			}
-			pt, pl, valid := unwrapUDPPacket(c.Pub.PSK, rbuf[:rn], time.Now())
+			pt, pl, valid := unwrapUDPPacket(outerKey, rbuf[:rn], time.Now())
 			if valid && pt == udpTypeData {
 				_ = sess.IngestWirePacket(pl)
 			}

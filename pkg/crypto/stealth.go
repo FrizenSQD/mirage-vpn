@@ -14,12 +14,13 @@ import (
 
 const (
 	// StealthTokenSize is 16 bytes nonce + 16 bytes truncated HMAC-SHA3-256.
-	StealthTokenSize = 32
-	stealthNonceSize = 16
-	stealthTagSize   = 16
-	stealthBucketSec = 30
-	replayCacheTTL   = 120 * time.Second
-	replayCacheLimit = 65536
+	StealthTokenSize     = 32
+	stealthNonceSize     = 16
+	stealthTagSize       = 16
+	stealthBucketSec     = 60
+	stealthWindowBuckets = 5 // ±5 minutes clock skew tolerance (±300s)
+	replayCacheTTL       = 11 * time.Minute
+	replayCacheLimit     = 65536
 
 	// UDPRouteSize = 12B CSPRNG salt + 16B masked SessionID (unlinkable across packets).
 	UDPRouteSize = 12 + SessionIDSize
@@ -105,7 +106,7 @@ func VerifyStealthTokenDetailed(psk []byte, carrierTag string, token []byte, now
 
 	baseBucket := now.Unix() / stealthBucketSec
 	matched := 0
-	for delta := int64(-1); delta <= 1; delta++ {
+	for delta := int64(-stealthWindowBuckets); delta <= stealthWindowBuckets; delta++ {
 		b := baseBucket + delta
 		if b < 0 {
 			continue

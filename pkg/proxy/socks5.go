@@ -11,17 +11,23 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
+	"github.com/mirage-vpn/mirage/pkg/routing"
 	"github.com/mirage-vpn/mirage/pkg/session"
 )
 
 // LocalProxy accepts both SOCKS5 (RFC 1928: TCP CONNECT + UDP ASSOCIATE!) and HTTP CONNECT
-// on a single local port and tunnels all connections over a socket-independent MIRAGE SCL Session.
+// on a single local port and tunnels all connections over a hot-swappable MIRAGE SCL Session.
+// When the underlying session expires (idle TTL, server restart, failover), SwapSession atomically
+// attaches the freshly re-handshaked session WITHOUT restarting LocalProxy!
 type LocalProxy struct {
-	Session *session.Session
+	sessMu   sync.RWMutex
+	Session  *session.Session
+	BypassRU bool // Route Russian domestic domains/services directly, keeping VPN exit IP off domestic IP lists
 
-	udpMu      sync.RWMutex
-	udpRelays  map[string]*socks5UDPRelay // target -> active relay
+	udpMu     sync.RWMutex
+	udpRelays map[string]*socks5UDPRelay // target -> active relay
 }
 
 func NewLocalProxy(sess *session.Session) *LocalProxy {
@@ -29,8 +35,27 @@ func NewLocalProxy(sess *session.Session) *LocalProxy {
 		Session:   sess,
 		udpRelays: make(map[string]*socks5UDPRelay),
 	}
-	sess.SetOnDatagram(lp.dispatchIncomingDatagram)
+	if sess != nil {
+		sess.SetOnDatagram(lp.dispatchIncomingDatagram)
+	}
 	return lp
+}
+
+// CurrentSession returns the currently active SCL session (safe across background reconnects).
+func (p *LocalProxy) CurrentSession() *session.Session {
+	p.sessMu.RLock()
+	defer p.sessMu.RUnlock()
+	return p.Session
+}
+
+// SwapSession hot-swaps the active SCL session after automatic re-handshake (D1).
+func (p *LocalProxy) SwapSession(newSess *session.Session) {
+	if newSess != nil {
+		newSess.SetOnDatagram(p.dispatchIncomingDatagram)
+	}
+	p.sessMu.Lock()
+	p.Session = newSess
+	p.sessMu.Unlock()
 }
 
 func (p *LocalProxy) Serve(ctx context.Context, ln net.Listener) error {
@@ -122,7 +147,31 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.
 
 	switch cmd {
 	case 0x01: // TCP CONNECT
-		st, err := p.Session.OpenStream(ctx, target)
+		if p.BypassRU && routing.ShouldBypassDirect(target) {
+			directConn, dErr := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", target)
+			if dErr != nil {
+				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				return
+			}
+			defer directConn.Close()
+			if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+				return
+			}
+			pipeDirectBiDir(conn, br, directConn)
+			return
+		}
+		sess := p.CurrentSession()
+		if sess == nil {
+			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		st, err := sess.OpenStream(ctx, target)
+		if err != nil {
+			// Retry once if the session was swapped mid-dial by automatic re-handshake!
+			if next := p.CurrentSession(); next != nil && next != sess {
+				st, err = next.OpenStream(ctx, target)
+			}
+		}
 		if err != nil {
 			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
@@ -210,7 +259,9 @@ func (p *LocalProxy) handleSOCKS5UDPAssociate(ctx context.Context, tcpCtrl net.C
 		ownedTargets = append(ownedTargets, target)
 		ownMu.Unlock()
 
-		_ = p.Session.SendDatagram(target, payload)
+		if sess := p.CurrentSession(); sess != nil {
+			_ = sess.SendDatagram(target, payload)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -317,7 +368,30 @@ func (p *LocalProxy) handleHTTPConnect(ctx context.Context, conn net.Conn, br *b
 	if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
 		target = net.JoinHostPort(target, "443")
 	}
-	st, err := p.Session.OpenStream(ctx, target)
+	if p.BypassRU && routing.ShouldBypassDirect(target) {
+		directConn, dErr := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", target)
+		if dErr != nil {
+			_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+			return
+		}
+		defer directConn.Close()
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			return
+		}
+		pipeDirectBiDir(conn, br, directConn)
+		return
+	}
+	sess := p.CurrentSession()
+	if sess == nil {
+		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	st, err := sess.OpenStream(ctx, target)
+	if err != nil {
+		if next := p.CurrentSession(); next != nil && next != sess {
+			st, err = next.OpenStream(ctx, target)
+		}
+	}
 	if err != nil {
 		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
@@ -328,6 +402,26 @@ func (p *LocalProxy) handleHTTPConnect(ctx context.Context, conn net.Conn, br *b
 		return
 	}
 	pipeBiDir(conn, br, st)
+}
+
+func pipeDirectBiDir(conn net.Conn, br *bufio.Reader, dst net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(dst, br)
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(conn, dst)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
 }
 
 func pipeBiDir(conn net.Conn, br *bufio.Reader, st *session.Stream) {

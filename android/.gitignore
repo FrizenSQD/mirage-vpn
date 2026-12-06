@@ -1,0 +1,19 @@
+# Local SDK paths
+local.properties
+
+# Gradle & Kotlin caches / build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Compiled native Go/CGO libraries & generated headers
+app/src/main/jniLibs/
+core/*.so
+core/*.h
+
+# APK & signing keys
+*.apk
+*.aab
+*.keystore
+*.jks

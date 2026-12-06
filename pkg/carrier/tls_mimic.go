@@ -81,7 +81,7 @@ func NewTLSMimicClient(
 	c.SplitPoints = nil
 
 	c.CustomDial = func(ctx context.Context, addr string) (net.Conn, error) {
-		d := &net.Dialer{Timeout: 5 * time.Second}
+		d := &net.Dialer{Timeout: 8 * time.Second}
 		rawConn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err

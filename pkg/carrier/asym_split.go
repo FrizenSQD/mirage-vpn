@@ -3,6 +3,7 @@ package carrier
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,8 +18,9 @@ import (
 //   - Downlink (GET _m_t=p) flows exclusively through DownlinkAddr
 // Includes event-driven idle sleep so zero polling connections occur when no streams are active.
 type AsymSplitClient struct {
-	Uplink   *Sub16KHTTPClient
-	Downlink *Sub16KHTTPClient
+	Uplink           *Sub16KHTTPClient
+	Downlink         *Sub16KHTTPClient
+	OnSessionExpired func(expired *session.Session)
 }
 
 func NewAsymSplitClient(uplinkAddr, downlinkAddr, decoyHost string, pub *mcrypto.PublicBundle, circular *desync.AutoCircular) *AsymSplitClient {
@@ -77,7 +79,13 @@ func (a *AsymSplitClient) Run(ctx context.Context, sess *session.Session, upWork
 					continue
 				}
 				body := sess.Codec().Encode(entMode, PackBatch(batch))
-				_, _, _, _ = a.Uplink.doSingleRequest(ctx, a.Uplink.ServerAddr, 'u', sess.ID, entMode, 512, body)
+				_, _, _, uErr := a.Uplink.doSingleRequest(ctx, a.Uplink.ServerAddr, 'u', sess.ID, entMode, 512, body)
+				if errors.Is(uErr, ErrSessionExpired) {
+					if a.OnSessionExpired != nil {
+						go a.OnSessionExpired(sess)
+					}
+					return
+				}
 			}
 		}()
 	}
@@ -121,6 +129,12 @@ func (a *AsymSplitClient) Run(ctx context.Context, sess *session.Session, upWork
 					maxDown = 11800
 				}
 				respBody, hasMore, _, err := a.Downlink.doSingleRequest(ctx, a.Downlink.ServerAddr, 'p', sess.ID, entMode, uint16(maxDown), nil)
+				if errors.Is(err, ErrSessionExpired) {
+					if a.OnSessionExpired != nil {
+						go a.OnSessionExpired(sess)
+					}
+					return
+				}
 				if err != nil {
 					moreHint = false
 					time.Sleep(50 * time.Millisecond)

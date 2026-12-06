@@ -23,13 +23,14 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/desync"
 	"github.com/mirage-vpn/mirage/pkg/entropy"
 	"github.com/mirage-vpn/mirage/pkg/proxy"
+	"github.com/mirage-vpn/mirage/pkg/sharelink"
 	"github.com/mirage-vpn/mirage/pkg/simulator"
 )
 
 const banner = `
 ╔══════════════════════════════════════════════════════════════════════════╗
-║   MIRAGE v3.2 — PQ Anti-TSPU VPN: Tagged Desync, MultiPath & H2/uTLS    ║
-║   X25519+ML-KEM-768 | HeaderProtect | Runtime Admin | Stall-Safe Probe  ║
+║   MIRAGE v4.0 — PQ Anti-TSPU VPN: Zero-PSK, Auto-Reauth & RU Split      ║
+║   X25519+ML-KEM-768 | HeaderProtect | Persistent Admin | L3 Android     ║
 ╚══════════════════════════════════════════════════════════════════════════╝`
 
 func main() {
@@ -55,6 +56,8 @@ func main() {
 		cmdRelay(os.Args[2:])
 	case "admin":
 		cmdAdmin(os.Args[2:])
+	case "link":
+		cmdLink(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -94,7 +97,10 @@ func printUsage() {
         mirage admin -c server.json add -label alice
         mirage admin -c server.json revoke -uid <16-hex>
         mirage admin -c server.json sentinel
-        mirage admin -c server.json migrate -backups relay2.example:443 -domains cdn2.example`)
+        mirage admin -c server.json migrate -backups relay2.example:443 -domains cdn2.example
+
+  mirage link -c client.json [-name "MIRAGE NL"]
+      Сгенерировать компактную ссылку подключения mirage://v1/... для Android-приложения.`)
 }
 
 func cmdKeygen(args []string) {
@@ -186,6 +192,7 @@ func cmdServer(args []string) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		log.Fatalf("parse server config: %v", err)
 	}
+	cfg.ConfigPath = *cfgPath
 
 	logger := log.New(os.Stdout, "", log.LstdFlags)
 	srv, err := proxy.NewServer(cfg, logger)
@@ -591,4 +598,27 @@ func cmdAdmin(args []string) {
 	} else {
 		fmt.Println(string(respBytes))
 	}
+}
+
+func cmdLink(args []string) {
+	fs := flag.NewFlagSet("link", flag.ExitOnError)
+	cfgPath := fs.String("c", "", "путь к client.json")
+	name := fs.String("name", "", "отображаемое имя профиля")
+	_ = fs.Parse(args)
+	if *cfgPath == "" {
+		log.Fatal("mirage link: укажите -c client.json")
+	}
+	raw, err := os.ReadFile(*cfgPath)
+	if err != nil {
+		log.Fatalf("read client config: %v", err)
+	}
+	var cfg proxy.ClientConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		log.Fatalf("parse client config: %v", err)
+	}
+	link, err := sharelink.Encode(cfg, *name)
+	if err != nil {
+		log.Fatalf("encode link: %v", err)
+	}
+	fmt.Println(link)
 }

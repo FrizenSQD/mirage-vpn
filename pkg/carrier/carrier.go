@@ -29,6 +29,11 @@ const (
 	DefaultMaxSessions        = 4096
 )
 
+// ErrSessionExpired is returned when the server authenticates the client's knock token
+// but signals {"status":"reauth"} because the SessionID expired (idle TTL, server restart,
+// or failover to an independent backup server). Clients automatically re-handshake upon seeing this!
+var ErrSessionExpired = errors.New("mirage/carrier: server signaled session reauth required")
+
 // SessionStore is the server-side registry mapping 128-bit SessionIDs to active SCL sessions.
 // Includes automatic TTL idle eviction and MaxSessions LRU cap to prevent unbounded memory growth.
 type SessionStore struct {
@@ -89,24 +94,27 @@ type AuthVerdict struct {
 	Revoked  bool
 	HasUser  bool
 	UserID   [mcrypto.UserIDSize]byte
+	AuthKey  []byte // Per-user UserSecret in multi-user mode (Zero-Shared-PSK!), or group PSK in single-user mode
 }
 
 // VerifyStealthAccess enforces strict access control:
 //   - When multi-user mode is enabled (Users != nil && Users.Count() > 0), 32-byte group PSK tokens are
-//     STRICTLY REJECTED! Only valid, non-revoked 40-byte personal user tokens are accepted.
+//     STRICTLY REJECTED! Only valid, non-revoked 56-byte Zero-Shared-PSK SealedUserTokens are accepted,
+//     returning the user's isolated personal Secret as AuthKey (eliminating cross-user linkability!).
 //   - In single-user mode (no Users configured), 32-byte group PSK tokens are accepted.
 func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now time.Time) AuthVerdict {
 	if st.Users != nil && st.Users.Count() > 0 {
-		if len(token) != mcrypto.UserStealthTokenSize {
+		if len(token) != mcrypto.SealedUserTokenSize {
 			return AuthVerdict{}
 		}
-		uid, ok, replay, rev := mcrypto.VerifyUserStealthTokenDetailed(st.Identity.PSK, st.Users, carrierTag, token, now, st.ReplayCache)
+		uid, userSec, ok, replay, rev := mcrypto.VerifySealedUserTokenDetailed(st.Identity.X25519Priv, st.Users, carrierTag, token, now, st.ReplayCache)
 		return AuthVerdict{
 			Allowed:  ok,
 			IsReplay: replay,
 			Revoked:  rev,
 			HasUser:  true,
 			UserID:   uid,
+			AuthKey:  userSec,
 		}
 	}
 	if len(token) == mcrypto.StealthTokenSize {
@@ -114,6 +122,7 @@ func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now
 		return AuthVerdict{
 			Allowed:  ok,
 			IsReplay: replay,
+			AuthKey:  st.Identity.PSK,
 		}
 	}
 	return AuthVerdict{}

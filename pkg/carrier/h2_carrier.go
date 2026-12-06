@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -61,6 +62,7 @@ func (s *H2Server) Serve(ctx context.Context, rawLn net.Listener) error {
 		TLSConfig:         s.TLSConfig,
 		Protocols:         &protos,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
 		<-ctx.Done()
@@ -136,14 +138,14 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch reqType {
 	case 'h':
-		hsCodec := entropy.NewCodec(s.Store.Identity.PSK)
+		hsCodec := entropy.NewCodec(auth.AuthKey)
 		initWire, decErr := hsCodec.Decode(entMode, body)
 		if decErr != nil {
 			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
 			return
 		}
 		polBytes, _ := s.Store.DefaultPolicy.Marshal()
-		acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
+		acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshakeWithAuth(s.Store.Identity, auth.AuthKey, initWire, polBytes)
 		if hsErr != nil {
 			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
 			return
@@ -154,18 +156,25 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
+		w.Header().Set("Server-Timing", "app;dur=0")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(hsCodec.Encode(entMode, acceptWire))
 
 	case 'd', 'p':
-		sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
-		if !s.Store.OwnsSession(sid, auth) {
-			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
-			return
-		}
+		sid := MaskSessionID(auth.AuthKey, token, maskedSID)
 		sess := s.Store.Get(sid)
 		if sess == nil {
-			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+			// D1: Valid cryptographically authenticated user whose session expired -> signal reauth!
+			var rnd [4]byte
+			_, _ = rand.Read(rnd[:])
+			w.Header().Set("Server-Timing", "app;dur=0")
+			w.Header().Set("ETag", fmt.Sprintf(`"r-%x"`, rnd))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"reauth"}`))
+			return
+		}
+		if !s.Store.OwnsSession(sid, auth) {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
 			return
 		}
 		sess.Touch()
@@ -186,7 +195,9 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if reqType == 'p' {
 			waitDur = 500 * time.Millisecond
 		}
+		holdStart := time.Now()
 		batch, _ := sess.PopOutboundBatch(r.Context(), maxDown, waitDur)
+		holdMs := time.Since(holdStart).Milliseconds()
 		var respBody []byte
 		if len(batch) > 0 {
 			respBody = sess.Codec().Encode(entMode, PackBatch(batch))
@@ -199,6 +210,7 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var rnd [4]byte
 		_, _ = rand.Read(rnd[:])
+		w.Header().Set("Server-Timing", fmt.Sprintf("app;dur=%d", holdMs))
 		w.Header().Set("ETag", fmt.Sprintf(`"%s-%x"`, etagPfx, rnd))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(respBody)
@@ -221,13 +233,18 @@ type H2Client struct {
 	InsecureSkip     bool
 	Pub              *mcrypto.PublicBundle
 	ClientASN        uint32
-	MaxReuseRequests uint64 // Rotate H2 connection every N requests
-	MaxBytesPerConn  int64  // Byte budget per H2 connection (e.g. 12500 on 16KB-capped ISPs; 0 = unlimited!)
+	MaxReuseRequests  uint64 // Rotate H2 connection every N requests
+	MaxBytesPerConn   int64  // Byte budget per H2 connection (e.g. 12500 on 16KB-capped ISPs; 0 = unlimited!)
+	MaxPacketsPerConn int    // Packet budget per H2 connection (2026 packet-count DPI defense; 0 = unlimited!)
+	ClockSkewForTest  time.Duration
+	OnSessionExpired  func(expired *session.Session)
 
+	clockOffset     atomic.Int64
 	mu              sync.Mutex
 	httpClient      *http.Client
 	reqOnPool       uint64
 	bytesOnPool     int64
+	pktsOnPool      int
 	PoolRotates     atomic.Uint64
 	H2Requests      atomic.Uint64
 	SuccessRequests atomic.Uint64
@@ -250,8 +267,27 @@ func (c *H2Client) SwitchEndpoint(newAddr string, newHosts []string) {
 	c.httpClient = c.newHTTP2Client()
 	c.reqOnPool = 0
 	c.bytesOnPool = 0
+	c.pktsOnPool = 0
 	c.PoolRotates.Add(1)
 	c.mu.Unlock()
+}
+
+func (c *H2Client) rawNow() time.Time { return time.Now().Add(c.ClockSkewForTest) }
+func (c *H2Client) now() time.Time    { return c.rawNow().Add(time.Duration(c.clockOffset.Load())) }
+func (c *H2Client) maybeSyncClock(dateHdr string) bool {
+	if dateHdr == "" {
+		return false
+	}
+	srvTime, err := http.ParseTime(dateHdr)
+	if err != nil {
+		return false
+	}
+	diff := srvTime.Sub(c.now())
+	if diff > 90*time.Second || diff < -90*time.Second {
+		c.clockOffset.Store(int64(srvTime.Sub(c.rawNow())))
+		return true
+	}
+	return false
 }
 
 func NewH2Client(serverAddr string, decoyHosts []string, fingerprint string, insecureSkip bool, pub *mcrypto.PublicBundle) *H2Client {
@@ -308,7 +344,8 @@ func (c *H2Client) getClient(estBytes int64) *http.Client {
 	defer c.mu.Unlock()
 	c.reqOnPool++
 	needRotate := (c.MaxReuseRequests > 0 && c.reqOnPool > c.MaxReuseRequests) ||
-		(c.MaxBytesPerConn > 0 && c.bytesOnPool+estBytes > c.MaxBytesPerConn && c.bytesOnPool > 0)
+		(c.MaxBytesPerConn > 0 && c.bytesOnPool+estBytes > c.MaxBytesPerConn && c.bytesOnPool > 0) ||
+		(c.MaxPacketsPerConn > 0 && c.pktsOnPool >= c.MaxPacketsPerConn)
 	if needRotate {
 		if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
 			oldTr.CloseIdleConnections()
@@ -316,6 +353,7 @@ func (c *H2Client) getClient(estBytes int64) *http.Client {
 		c.httpClient = c.newHTTP2Client()
 		c.reqOnPool = 1
 		c.bytesOnPool = 0
+		c.pktsOnPool = 0
 		c.PoolRotates.Add(1)
 	}
 	return c.httpClient
@@ -324,15 +362,27 @@ func (c *H2Client) getClient(estBytes int64) *http.Client {
 func (c *H2Client) addPoolBytes(n int64) {
 	c.mu.Lock()
 	c.bytesOnPool += n
+	c.pktsOnPool += int((n + 1399) / 1400)
 	c.mu.Unlock()
 }
 
 func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.SessionIDSize]byte, entMode entropy.Mode, maxDown uint16, body []byte) ([]byte, bool, string, error) {
-	token, err := c.Pub.GenerateKnockToken(carrierTagH2, time.Now())
+	rBody, hasMore, proto, status, _, err := c.doH2RequestFull(ctx, reqType, sid, entMode, maxDown, body)
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, proto, err
 	}
-	maskedSID := MaskSessionID(c.Pub.PSK, token, sid)
+	if status != http.StatusOK {
+		return rBody, false, proto, fmt.Errorf("h2 unexpected HTTP status %d", status)
+	}
+	return rBody, hasMore, proto, nil
+}
+
+func (c *H2Client) doH2RequestFull(ctx context.Context, reqType byte, sid [mcrypto.SessionIDSize]byte, entMode entropy.Mode, maxDown uint16, body []byte) ([]byte, bool, string, int, string, error) {
+	token, err := c.Pub.GenerateKnockToken(carrierTagH2, c.now())
+	if err != nil {
+		return nil, false, "", 0, "", err
+	}
+	maskedSID := MaskSessionID(c.Pub.AuthKey(), token, sid)
 	ga := base64.RawURLEncoding.EncodeToString(token)
 	gid := encodeGID(maskedSID, reqType, entMode, maxDown)
 
@@ -347,7 +397,7 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, "", 0, "", err
 	}
 	req.Host = host
 	req.Header.Set("User-Agent", randomPick(decoyUserAgents))
@@ -361,38 +411,54 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 	resp, err := c.getClient(int64(len(body)) + int64(maxDown)/2 + 512).Do(req)
 	if err != nil {
 		c.FailedRequests.Add(1)
-		return nil, false, "", err
+		return nil, false, "", 0, "", err
 	}
 	defer resp.Body.Close()
 	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 131072))
 	if err != nil {
 		c.FailedRequests.Add(1)
-		return nil, false, resp.Proto, err
+		return nil, false, resp.Proto, resp.StatusCode, resp.Header.Get("Date"), err
 	}
 	c.addPoolBytes(int64(len(body)) + int64(len(rBody)) + 400)
 	c.H2Requests.Add(1)
-	c.SuccessRequests.Add(1)
-	rtt := time.Since(reqStart).Milliseconds()
-	if rtt < 1 {
-		rtt = 1
+	etag := resp.Header.Get("ETag")
+	holdMs := parseServerTimingDurMs(resp.Header.Get("Server-Timing"))
+	if strings.HasPrefix(etag, `"r-`) || bytes.Equal(rBody, []byte(`{"status":"reauth"}`)) {
+		return rBody, false, resp.Proto, resp.StatusCode, resp.Header.Get("Date"), ErrSessionExpired
 	}
-	c.LastRTTMs.Store(rtt)
-	hasMore := strings.HasPrefix(resp.Header.Get("ETag"), `"m-`)
-	return rBody, hasMore, resp.Proto, nil
+	if resp.StatusCode == http.StatusOK {
+		c.SuccessRequests.Add(1)
+		netRTT := time.Since(reqStart).Milliseconds() - holdMs
+		if netRTT < 1 {
+			netRTT = 1
+		}
+		if reqType != 'p' || holdMs > 0 {
+			c.LastRTTMs.Store(netRTT)
+		}
+	}
+	hasMore := strings.HasPrefix(etag, `"m-`)
+	return rBody, hasMore, resp.Proto, resp.StatusCode, resp.Header.Get("Date"), nil
 }
 
 func (c *H2Client) Handshake(ctx context.Context) (*session.Session, string, error) {
 	var sid [mcrypto.SessionIDSize]byte
 	_, _ = rand.Read(sid[:])
-	meta := []byte(fmt.Sprintf(`{"v":3,"asn":%d}`, c.ClientASN))
+	meta := []byte(fmt.Sprintf(`{"v":4,"asn":%d}`, c.ClientASN))
 	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, meta)
 	if err != nil {
 		return nil, "", err
 	}
-	hsCodec := entropy.NewCodec(c.Pub.PSK)
-	respBody, _, proto, err := c.doH2Request(ctx, 'h', sid, entropy.ModeBalanced, 8192, hsCodec.Encode(entropy.ModeBalanced, initWire))
+	hsCodec := entropy.NewCodec(c.Pub.AuthKey())
+	encodedInit := hsCodec.Encode(entropy.ModeBalanced, initWire)
+	respBody, _, proto, status, dateHdr, err := c.doH2RequestFull(ctx, 'h', sid, entropy.ModeBalanced, 8192, encodedInit)
+	if err == nil && status != http.StatusOK && c.maybeSyncClock(dateHdr) {
+		respBody, _, proto, status, _, err = c.doH2RequestFull(ctx, 'h', sid, entropy.ModeBalanced, 8192, encodedInit)
+	}
 	if err != nil {
 		return nil, proto, err
+	}
+	if status != http.StatusOK {
+		return nil, proto, fmt.Errorf("h2 handshake rejected (HTTP %d)", status)
 	}
 	acceptWire, err := hsCodec.Decode(entropy.ModeBalanced, respBody)
 	if err != nil {
@@ -464,6 +530,12 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 					reqType = 'p'
 				}
 				respBody, hasMore, _, rErr := c.doH2Request(ctx, reqType, sess.ID, entropy.ModeRaw, maxDown, reqBody)
+				if errors.Is(rErr, ErrSessionExpired) {
+					if c.OnSessionExpired != nil {
+						go c.OnSessionExpired(sess)
+					}
+					return
+				}
 				if rErr != nil {
 					moreHint = false
 					time.Sleep(40 * time.Millisecond)

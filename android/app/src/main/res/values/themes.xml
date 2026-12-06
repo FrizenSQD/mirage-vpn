@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MirageVPN" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/mirage_accent</item>
+        <item name="colorOnPrimary">@color/mirage_accent_on</item>
+        <item name="android:windowBackground">@color/mirage_screen_bg</item>
+        <item name="android:statusBarColor">@color/mirage_screen_bg</item>
+        <item name="android:navigationBarColor">@color/mirage_screen_bg</item>
+    </style>
+</resources>

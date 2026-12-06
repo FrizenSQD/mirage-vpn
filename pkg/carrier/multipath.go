@@ -3,6 +3,7 @@ package carrier
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -121,12 +122,13 @@ func (re *RelayEndpoint) UsedCount() uint64 {
 //   - Killing/blocking any relay mid-transfer causes ZERO dropped user streams!
 //   - Supports live migration (ReplaceRelays) when server ProbeSentinel sends FrameMigrateHint!
 type MultiPathClient struct {
-	mu      sync.RWMutex
-	relays  []*RelayEndpoint
-	rrIdx   atomic.Uint64
-	Pub     *mcrypto.PublicBundle
-	Sampler *shaper.CDNTrafficSampler
-	base    *Sub16KHTTPClient
+	mu               sync.RWMutex
+	relays           []*RelayEndpoint
+	rrIdx            atomic.Uint64
+	Pub              *mcrypto.PublicBundle
+	Sampler          *shaper.CDNTrafficSampler
+	base             *Sub16KHTTPClient
+	OnSessionExpired func(expired *session.Session)
 }
 
 func NewMultiPathClient(endpoints []RelayEndpoint, pub *mcrypto.PublicBundle, safeCeiling int, circular *desync.AutoCircular) *MultiPathClient {
@@ -302,6 +304,12 @@ func (m *MultiPathClient) workerLoop(ctx context.Context, sess *session.Session,
 		// Use a per-relay client sharing the same host/decoy sharding!
 		cli := NewSub16KHTTPClient(ep.Addr, ep.DecoyHost, m.Pub, nil)
 		respBody, hasMore, _, reqErr := cli.doSingleRequest(ctx, ep.Addr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+		if errors.Is(reqErr, ErrSessionExpired) {
+			if m.OnSessionExpired != nil {
+				go m.OnSessionExpired(sess)
+			}
+			return
+		}
 		if reqErr != nil {
 			ep.markFailure(time.Now())
 			moreHint = false

@@ -1,82 +1,79 @@
-# MIRAGE v3.2 — Экспериментальный постквантовый анти-DPI VPN-протокол
+# MIRAGE v4.0 — Постквантовый анти-DPI VPN-протокол и Android-клиент
 
-**MIRAGE** (*Morphing, Interleaved, Resilient Anti-DPI Gateway Engine*) — открытый исследовательский VPN/прокси-протокол на Go 1.26+ (`crypto/mlkem`, `refraction-networking/utls`, `golang.org/x/net/http2`), реализующий сокетно-независимые сессии поверх нескольких транспортов, двустороннюю криптографическую интеграцию с **Zapret 2.0 (`bol-van/zapret2`)**, loopback Admin Control Plane и адаптацию к пороговым ограничениям провайдеров.
+**MIRAGE** (*Morphing, Interleaved, Resilient Anti-DPI Gateway Engine*) — открытый VPN/прокси-протокол на Go 1.26+ (`crypto/mlkem`, `refraction-networking/utls`, `golang.org/x/net/http2`), реализующий сокетно-независимые постквантовые сессии (`Session Continuity Layer`), Zero-Shared-PSK многопользовательскую аутентификацию, прозрачное автовосстановление сессий, двустороннюю криптографическую интеграцию с **Zapret 2.0 (`bol-van/zapret2`)**, персистентный loopback Admin Control Plane, отечественный split-routing и нативное Android-приложение (`VpnService` + Go/gVisor L3 TUN).
 
 > **Преемственность:** архитектура сокетно-независимой сессии (`Session Continuity Layer`) опирается на модель **Turbo Tunnel** (David Fifield, 2020), используемую в Tor Snowflake и dnstt.
 
 ---
 
-## Реально работающие и сквозным образом подключённые возможности (v3.2)
+## Реально работающие и сквозным образом подключённые возможности (v4.0)
 
-Каждая перечисленная ниже функция подключена end-to-end между клиентом и сервером и проверена интеграционными тестами с `-count=1 -race`:
+Все перечисленные ниже возможности подключены end-to-end между клиентом и сервером и проверены полным набором юнит-, интеграционных и приёмочных тестов (`13` пакетов, `go test -count=1 -v -race ./...`):
 
-1. **Постквантовая криптография и защита от связывания запросов ([pkg/crypto](pkg/crypto), [pkg/entropy](pkg/entropy)):**
+1. **Постквантовая криптография и Zero-Shared-PSK изоляция пользователей ([pkg/crypto](pkg/crypto), [pkg/sharelink](pkg/sharelink)):**
    * 1-RTT гибридный хендшейк **X25519 + ML-KEM-768 (FIPS 203)** + **HKDF-SHA3-256** + **AES-256-GCM** + эпохальная ротация ключей (PFS) + 512-битное окно anti-replay + QUIC-подобная ретрансмиссия со свежим `Seq`/`Nonce`.
-   * **Header Protection:** `SessionID` не передаётся в теле wire-пакета открытым текстом (привязан только в неявном AAD), а `Epoch | Seq | Flags` маскируются одноразовой маской на каждый пакет (`HeaderSalt_12B`).
-   * **IND-CPA рандомизация кодека энтропии:** каждый вызов `Codec.Encode` генерирует свежий 8-байтный IV + потоковую маску `SHAKE256` (на 200 POST-телах одной сессии `maxCommonPrefix = 1B`, `0` связанных пар).
+   * **Header Protection + IND-CPA кодек:** `SessionID` никогда не передаётся в теле wire-пакета открытым текстом (привязан в неявном AAD), `Epoch | Seq | Flags` маскируются одноразовой маской (`HeaderSalt_12B`), а каждый вызов `Codec.Encode` добавляет свежий 8-байтный IV + потоковую маску `SHAKE256`.
+   * **Zero-Shared-PSK (v4.0):** в multi-user режиме общий `PSK` полностью удалён из клиентских конфигов и ссылок `mirage://v1/...` (`sharelink.Encode` автоматически вырезает `psk`). Клиент формирует **56-байтный `SealedUserToken`** (`ephemeralX25519Pub(32B) || maskedUID(8B) || HMAC-SHA3-256(userSecret)(16B)`), который сервер открывает за `O(1)` через `serverX25519Priv`. Даже злоумышленник с купленной подпиской не получает общего секрета и не может раскрыть чужой `UID`, расшифровать чужие обёртки UDP или связать запросы других пользователей.
 
-2. **Многопользовательский режим и runtime-управление без перезапуска ([pkg/crypto/users.go](pkg/crypto/users.go), [pkg/proxy/admin.go](pkg/proxy/admin.go), `mirage admin`):**
-   * Когда на сервере заданы пользователи (`users` в `server.json`), **общий 32-байтный PSK-токен строго отклоняется** — принимаются только персональные 40-байтные несвязываемые токены (`user_id_hex` + `user_secret`).
-   * **Loopback-only Admin API (`admin_listen` строго `127.0.0.1` / `[::1]` + константно-временный Bearer `admin_token`):** команды `mirage admin revoke -uid <hex>` и `mirage admin add -label <name>` мгновенно отзывают или добавляют пользователей **в рантайме без перезапуска сервера** — активные сессии отозванного пользователя закрываются немедленно, а остальные клиенты продолжают работу без обрыва.
-   * **Честная оговорка:** изменения через Admin API действуют в памяти работающего процесса; чтобы они сохранились после перезапуска сервера, их нужно также отразить в `server.json`.
+2. **Прозрачное автовосстановление сессии без перезапуска прокси/VPN ([pkg/carrier](pkg/carrier), [pkg/proxy/client.go](pkg/proxy/client.go), [pkg/proxy/socks5.go](pkg/proxy/socks5.go)):**
+   * Если сервер забыл сессию (простой > 5 мин / TTL 300с, перезапуск сервера или переезд на независимый резервный сервер с теми же ключами), сервер проверяет криптографический токен **до** поиска сессии и отвечает валидному клиенту `200 OK` + `{"status":"reauth"}`. Неавторизованные запросы и зонды по-прежнему уходят в `SilentMirror` (`400`/`404`/`405`) — факт работы VPN не раскрывается.
+   * Клиент сериализует восстановление под `reconnectMu` (с backoff `150ms..3s`), выполняет новый 1-RTT PQ-хендшейк и горячо подменяет сессию в `LocalProxy.SwapSession` и Android TUN (`OnSessionChanged`) без перезапуска приложения.
 
-3. **Двусторонний криптографический Desync для Zapret 2.0 ([zapret2/mirage-tagged-desync.lua](zapret2/mirage-tagged-desync.lua), [pkg/desync/tagged_fake.go](pkg/desync/tagged_fake.go)):**
-   * Клиентские конфиги ([nfqws2-client.conf](zapret2/nfqws2-client.conf) с `NFQWS2_OPT`, [winws2-client.bat](zapret2/winws2-client.bat) с `--wf-tcp-out`/`--wf-tcp-in`) ставят штатный оркестратор `circular` **строго до `--payload=tls_client_hello`** с `--in-range=-s5556` (чтобы входящие пустые RST доходили до детектора), без `wssize` и без конфликтующего Go-сплита `ClientHello`.
-   * Метка фейка (`IPv4 ip_id` 16 бит + `TCP TSval` 32 бита) вычисляется стандартным встроенным примитивом zapret2 **`hkdf("sha256", salt, key, info, 6)`** без привязки к часам (только `(dport, seq, ack)`). Серверный `nfqws2 --server` ([nfqws2-server.conf](zapret2/nfqws2-server.conf)) тихо отбрасывает помеченные фейки (`VERDICT_DROP`).
-   * **Известные ограничения метки:** работает только на **IPv4** (в IPv6 нет `ip_id`); в Windows TCP Timestamps выключены по умолчанию (остаются 16 бит `ip_id`, ~1 ложный дроп на 65 536 первых пакетов — включается через `netsh int tcp set global timestamps=enabled`); может сломаться, если NAT/middlebox переписывает `ip_id`/`seq`; скачок `ip_id`/`TSval` отличается от последовательных счётчиков ОС (инженерный компромисс вместо хрупкого `autottl`).
+3. **Устойчивость к сдвигу часов клиента ([pkg/crypto/stealth.go](pkg/crypto/stealth.go), [pkg/carrier/sub16k_http.go](pkg/carrier/sub16k_http.go), [pkg/carrier/h2_carrier.go](pkg/carrier/h2_carrier.go)):**
+   * Нативное окно приёма токенов расширено до **±5 минут** (`60s` бакеты, ±5 бакетов, `replayCacheTTL = 11m`).
+   * Если системные часы клиента сбиты сильнее 90 секунд (вплоть до часов или суток), клиент автоматически вычисляет `clockOffset` по стандартному HTTP-заголовку `Date:` из ответа сервера и повторяет запрос без дополнительных эндпоинтов.
 
-4. **Стелс-калибровка порога провайдера с защитой от медленных каналов ([pkg/probe/threshold.go](pkg/probe/threshold.go), `CalibrateThreshold` в [sub16k_http.go](pkg/carrier/sub16k_http.go)):**
-   * При `"auto_probe_threshold": true` клиент запускает раздельный бинарный поиск (`4 КБ .. 128 КБ`) для downlink и uplink и выставляет бюджет на **20% ниже найденного порога** (или включает Keep-Alive на чистом канале).
-   * **Отличие медленного канала от blackhole:** вместо жёсткого короткого общего таймаута используется `progressDeadlineConn` (idle stall detector: по умолчанию `StallTimeout = 2s` с обновлением дедлайна на каждом реально переданном чанке + общий предел `MaxTrialTime = 15s`) и `RetriesPerStep = 2` (размер признаётся заблокированным только при провале всех попыток). Медленный LTE/3G-канал, на котором байты стабильно движутся, **не создаёт ложный порог**.
-   * **Стелс-формат в plain HTTP:** без `?cal=1`, без заголовка `X-Probe-Size` и без паттерна `abcdefghij` — размер пробы упакован в 2-байтное поле внутри `_gid`, URI выбирается из стандартного списка `decoyURIs`, а тело заполняется IV-рандомизированным кодеком `ModeBalanced`.
-   * Эвристическое многомодальное распределение размеров соединений (`CDNTrafficSampler`, подключено и в `Sub16KHTTPClient`, и в `MultiPathClient`) сглаживает гистограмму размеров ниже найденного порога (веса распределения — эвристическая модель, настраиваемая оператором).
+4. **Персистентный Loopback Admin API ([pkg/proxy/admin.go](pkg/proxy/admin.go), [pkg/proxy/server.go](pkg/proxy/server.go), `mirage admin`):**
+   * `admin_listen` строго ограничен `127.0.0.1` / `[::1]` и защищён константно-временным Bearer `admin_token` (от 16 символов); через туннель пользователи до него не дотянутся из-за SSRF-фильтра.
+   * Операции `mirage admin add` и `mirage admin revoke` мгновенно применяются в рантайме (активные сессии отозванного пользователя закрываются сразу, остальные клиенты не затрагиваются) **и атомарно сохраняются на диск** (`users_file` или `server.json` через `CreateTemp` + `Sync` + `Chmod(0600)` + `Rename`), полностью переживая перезапуск сервера. Исправлена работа `add` при изначально пустом реестре пользователей.
 
-5. **Коллективный ASN-оракул с реальной телеметрией и защитой от обхода кворума ([pkg/telemetry/asn_oracle.go](pkg/telemetry/asn_oracle.go)):**
-   * Клиент отправляет `FrameASNReport` **не на старте с константами**, а только после `>= 3` реальных сетевых обменов с фактическим соотношением успехов/ошибок, реальным замеренным RTT и измеренными порогами калибровки.
-   * Сервер принимает голоса **только от аутентифицированных пользователей multi-user реестра (`uid:<hex>`)** с кворумом `MinDistinctReporters >= 2` (1 голос на `uid`). В single-user режиме `FrameASNReport` намеренно отклоняется, чтобы переподключения одного клиента не могли обойти кворум.
-   * **Честные оговорки:** (1) `client_asn` сейчас задаётся пользователем в `client.json` вручную (автоопределение по локальной GeoIP-базе — в Roadmap); (2) сервер на L3/L4 неизбежно видит IP клиента, но агрегация оракула хранится только по номеру ASN без сохранения IP.
+5. **Надёжный транспортный уровень, асинхронный UDP и защита от угона даунлинка ([pkg/session/scl.go](pkg/session/scl.go), [pkg/proxy/server.go](pkg/proxy/server.go), [pkg/carrier/udp_cps.go](pkg/carrier/udp_cps.go)):**
+   * **Без deadlock под высокой нагрузкой:** в `Session` выделена неблокирующая приоритетная очередь `ctrlCh` (`4096`) для `ACK`/`StreamOpenOK`/`MorphUpdate`/`MigrateHint`, очередь данных `sendCh` (`4096`) и флаг `dispatched`, устраняющий преждевременный retransmission storm.
+   * **Асинхронный UDP на сервере:** обработчик `OnDatagram` выполняется в отдельных горутинах с семафором (`256`), поэтому один молчащий UDP-узел (2с таймаут) не замораживает остальных пользователей.
+   * **Защита `UDPCPSServer` от спуфинга:** адрес даунлинка (`s.peers[sid]`) обновляется **строго после** успешной AEAD- и anti-replay проверки (`IngestWirePacketDetailed`) — повторённый или подделанный пакет со спуфнутого IP не может угнать чужой даунлинк.
 
-6. **Мультипутевой пул релеев ([pkg/carrier/multipath.go](pkg/carrier/multipath.go), `mirage relay`), `ProbeSentinel` и миграция носителей:**
-   * `MultiPathClient` распределяет соединения одной сессии по $N$ релеям без ключей расшифровки и переживает внезапную гибель любого релея без обрыва потока.
-   * **Честная оговорка о релеях:** релей не видит содержимое и `SessionID`, но **видит IP клиента и тайминги** (это не zero-knowledge на L3/L4); в TLS-режиме SNI должен соответствовать домену/сертификату, привязанному к этому релею/CDN.
-   * **Честная оговорка по `ProbeSentinel` (HTTP vs TLS/H2):** автоматическая рассылка `FrameMigrateHint` срабатывает только на подтверждённые in-path replay-атаки (в plain HTTP, где перехваченный токен может быть повторён цензором). В режимах `tls-mimic` и `h2` токены скрыты внутри TLS и цензор не может их повторить, поэтому в TLS/H2 `ProbeSentinel` служит датчиком телеметрии зондирований (`mirage admin sentinel`), а проактивную миграцию оператор запускает вручную командой `mirage admin migrate -backups ...` (`POST /v1/migrate`).
-   * **Миграция на всех TCP-носителях:** при `allow_auto_migrate: true` получение `FrameMigrateHint` переключает адрес и домен не только в `multipath` (`ReplaceRelays`), но и в `sub16k-http`, `tls-mimic` (с обновлением SNI и сбросом keep-alive сокетов), `split-asym`, `udp-fallback` и `h2` (`SwitchEndpoint` с ротацией пула).
+6. **Неблокирующая стелс-калибровка, лимит пакетов и честный сетевой RTT ([pkg/probe/threshold.go](pkg/probe/threshold.go), [pkg/telemetry/asn_oracle.go](pkg/telemetry/asn_oracle.go)):**
+   * **Мгновенный старт (`"background_probe": true`):** клиент завершает `Connect()` за 1-RTT и запускает стелс-калибровку порога (`4 КБ .. 128 КБ`) в фоне, не блокируя открытие первых страниц. Медленные каналы по-прежнему защищены от ложного blackhole через `progressDeadlineConn` (`StallTimeout = 2s`, `MaxTrialTime = 15s`, `RetriesPerStep = 2`).
+   * **Лимит пакетов на сокет (`max_packets_per_conn`):** в дополнение к байтовому бюджету (`h2_max_bytes_per_conn` / `sub16k`) носители `Sub16KHTTPClient` и `H2Client` умеют ротировать TCP/H2-соединения по оценке числа пакетов — защита от порогов ТСПУ по количеству пакетов на поток.
+   * **Честный сетевой RTT и непрерывная ASN-телеметрия:** сервер отдаёт время удержания long-poll в стандартном заголовке `Server-Timing: app;dur=<ms>`, клиент вычитает его из замера RTT и периодически обновляет `FrameASNReport` (после первых 3 обменов, а затем при появлении ошибок или каждые 10+ новых обменов). Голосуют только авторизованные пользователи multi-user реестра с кворумом `MinDistinctReporters >= 2`.
 
-7. **Носители, RFC/nginx-корректный `SilentMirror`, SOCKS5 `UDP ASSOCIATE` и безопасность сервера:**
-   * **HTTP/2 (`h2`) поверх `uTLS` ([h2_carrier.go](pkg/carrier/h2_carrier.go)):** поддерживает ротацию и по числу запросов, и по **байтовому бюджету (`h2_max_bytes_per_conn`)**. **Честная оговорка:** TLS-рукопожатие формирует `uTLS` (Chrome с GREASE), но слой HTTP/2-фреймов взят из `golang.org/x/net/http2` (чьи `SETTINGS` и порядок псевдозаголовков отличаются от реального Chrome — для маскировки H2-отпечатка рекомендуется CDN или nginx перед сервером).
-   * **SOCKS5 TCP CONNECT + `UDP ASSOCIATE` (RFC 1928)** на `127.0.0.1` ([socks5.go](pkg/proxy/socks5.go)).
-   * **Серверная защита:** запрет тихих self-signed сертификатов (`allow_self_signed: false`), SSRF-фильтр с защитой от DNS rebinding ([dial_policy.go](pkg/proxy/dial_policy.go)), TTL/LRU сборщик мусора в `SessionStore`, типизированная обработка сетевых ошибок ([neterr.go](pkg/desync/neterr.go)), 0 TCP-соединений в простое, RFC/nginx статусы `SilentMirror` (`400`/`404`/`405`/`200`).
+7. **RU Split-Routing и нативный Android-клиент ([pkg/routing/ru_bypass.go](pkg/routing/ru_bypass.go), [android/](android/)):**
+   * **ПК (`"bypass_ru": true`):** локальные/приватные подсети, домены `.ru`/`.рф`/`.su`/`.by`, российские банки, маркетплейсы и государственные сервисы идут напрямую мимо VPN, снижая риск попадания выходного IP сервера в телеметрию отечественных сервисов.
+   * **Android (`com.mirage.vpn`, `android/`):** нативный L3 `VpnService` + встроенное Go/CGO ядро (`libmirage.so` на `tun2socks/v2` + `gVisor` netstack), импорт Zero-PSK ссылок `mirage://v1/...`, DNS-over-TCP без утечек, переключатель режимов `TLS-Mimic:2083` ↔ `HTTP/2:2096`, горячая подмена сессии при реконнекте (`OnSessionChanged`) и тумблер исключения российских банков/маркетплейсов/сервисов (`addDisallowedApplication`).
+
+8. **Двусторонний криптографический Desync (Zapret 2.0), MultiPath, `ProbeSentinel` и защита сервера:**
+   * Конфиги Zapret 2.0 ([zapret2/](zapret2/)) с метками на встроенном `hkdf("sha256", ...)` (без зависимости от часов; ограничения: только IPv4, на Windows требуется `timestamps=enabled`, чувствительность к NAT-перезаписи `ip_id`/`seq`).
+   * `MultiPathClient` по пулу релеев (релеи не видят содержимое и `SessionID`, но видят IP клиента и тайминги), `ProbeSentinel` + миграция (`FrameMigrateHint` / `mirage admin migrate`) на всех TCP/TLS/H2-носителях.
+   * Запрет тихих self-signed сертификатов, SSRF-фильтр с защитой от DNS rebinding ([dial_policy.go](pkg/proxy/dial_policy.go)), TTL/LRU сборщик мусора `SessionStore`, 0 TCP-соединений в простое, RFC/nginx-корректный `SilentMirror`.
 
 ---
 
 ## Честный список ограничений и открытых задач (Roadmap)
 
-* **Ручной `client_asn`:** клиент пока не определяет собственный ASN автоматически (нужна опциональная локальная GeoIP/ASN-база без сетевых утечек).
-* **In-memory персистентность Admin API:** операции `mirage admin add/revoke` мгновенно применяются в рантайме без перезапуска, но пока не перезаписывают `server.json` на диске автоматически.
-* **Нет заимствования чужого TLS-сертификата без собственного домена** (как в XTLS-REALITY / ShadowTLS v3) — для `tls-mimic`/`h2` нужен свой домен с валидным CA-сертификатом или CDN.
-* **Нет нативного браузерного стека HTTP/2** (уровня Chromium/NaiveProxy) — отпечаток H2-фреймов соответствует `x/net/http2`.
-* **Нет специализированного контроля перегрузки** (BBR / Brutal CC в `udp-cps`).
-* **Нет системной клиентской обвязки:** L3 TUN, split-routing, защита DNS, мобильные клиенты, подписки.
-* **Не проводились полевые испытания на реальных операторах РФ:** встроенный `pkg/simulator` — это локальный регрессионный стенд для воспроизводимой проверки кода, а не доказательство работы на конкретном ISP.
+* **Ручной `client_asn`:** клиент не определяет собственный ASN автоматически (нужна опциональная локальная GeoIP/ASN-база без внешних сетевых запросов).
+* **Нет заимствования чужого TLS-сертификата без собственного домена** (уровня XTLS-REALITY / ShadowTLS v3) — для `tls-mimic`/`h2` нужен свой домен с валидным CA-сертификатом или CDN.
+* **Стек HTTP/2 на уровне `x/net/http2`:** TLS-рукопожатие формирует `uTLS` (Chrome с GREASE), но слой HTTP/2-фреймов взят из `golang.org/x/net/http2` (чьи `SETTINGS` и порядок псевдозаголовков отличаются от Chromium/NaiveProxy — для полной маскировки H2 рекомендуется CDN или nginx перед сервером).
+* **Миграция на сервер с другими ключами:** `FrameMigrateHint` намеренно передаёт только адрес/домен, но не новый публичный ключ (чтобы исключить MITM); переезд на независимый сервер с тем же ключевым материалом работает полностью прозрачно (через авто-`reauth`), а для узлов с разными ключами требуется список доверенных узлов в профиле.
+* **Нет специализированного congestion control** (BBR / Brutal CC в `udp-cps`) и нет десктопного L3 TUN-адаптера (на Windows/Linux/macOS клиент работает как локальный SOCKS5/HTTP прокси; нативный L3 TUN реализован для Android).
+* **Зависимость от конкретного провайдера:** встроенный `pkg/simulator` — детерминированный регрессионный стенд для проверки кода; реальная проходимость через ТСПУ зависит от конкретного ASN, репутации IP/домена сервера и текущих фильтров провайдера.
 
 ---
 
 ## Быстрый старт и проверка
 
 ```bash
-# Полный прогон всех 11 пакетов (включая runtime Admin revoke/add/migrate,
-# стелс-калибровку 24KB + тест медленного канала без ложного blackhole,
-# реальную multi-user ASN-телеметрию, MultiPath, H2+uTLS, SOCKS5 UDP ASSOCIATE и SSRF)
+# Полный прогон всех 13 пакетов с детектором гонок (включая v4.0 приёмочные тесты D1-D9)
+go vet ./...
 go test -count=1 -v -race ./...
 
-# Сборка бинарника
+# Сборка CLI-бинарника
 go build -o mirage ./cmd/mirage
 
-# Генерация ключей, конфигов (включая admin_token) и корректных команд Zapret 2.0
+# Генерация ключей, конфигов (включая admin_token) и конфигов Zapret 2.0
 ./mirage keygen -out-server server.local.json -out-client client.local.json
 ./mirage zapret2-gen -port 443
 
-# Управление работающим сервером без перезапуска (loopback Admin API)
+# Runtime-управление пользователями с атомарным сохранением на диск (loopback Admin API)
 ./mirage admin -c server.local.json list
 ./mirage admin -c server.local.json add -label alice
 ./mirage admin -c server.local.json revoke -uid <16-hex>

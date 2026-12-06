@@ -48,11 +48,20 @@ type PublicBundle struct {
 	HasUserCreds bool             `json:"-"`
 }
 
-// GenerateKnockToken automatically produces a 40-byte per-user token when UserID/UserSecret are configured,
-// or a 32-byte group PSK token in single-user deployments.
+// AuthKey returns the per-user personal secret in multi-user mode (Zero-Shared-PSK!),
+// or falls back to the group PSK in single-user mode.
+func (p *PublicBundle) AuthKey() []byte {
+	if p.HasUserCreds && len(p.UserSecret) >= 16 {
+		return p.UserSecret
+	}
+	return p.PSK
+}
+
+// GenerateKnockToken automatically produces a 56-byte Zero-Shared-PSK sealed token when UserID/UserSecret are configured
+// (requiring NO group PSK!), or a 32-byte group PSK token in single-user deployments.
 func (p *PublicBundle) GenerateKnockToken(carrierTag string, now time.Time) ([]byte, error) {
 	if p.HasUserCreds {
-		tok, err := GenerateUserStealthToken(p.PSK, p.UserID, p.UserSecret, carrierTag, now)
+		tok, err := GenerateSealedUserToken(p.X25519Pub, p.UserID, p.UserSecret, carrierTag, now)
 		if err != nil {
 			return nil, err
 		}
@@ -164,12 +173,35 @@ func ParsePublicBundle(pskB64, xPubB64, pqPubB64 string) (*PublicBundle, error) 
 }
 
 // ParsePublicBundleWithUser parses server public keys and optional per-user revocation credentials.
+// In multi-user mode (user_id_hex + user_secret provided), group PSK is OPTIONAL and may be omitted completely (Zero-Shared-PSK)!
 func ParsePublicBundleWithUser(pskB64, xPubB64, pqPubB64, userIDHex, userSecretB64 string) (*PublicBundle, error) {
-	pub, err := ParsePublicBundle(pskB64, xPubB64, pqPubB64)
-	if err != nil {
-		return nil, err
+	hasUser := userIDHex != "" || userSecretB64 != ""
+	var psk []byte
+	if pskB64 != "" {
+		var err error
+		psk, err = base64.StdEncoding.DecodeString(pskB64)
+		if err != nil {
+			return nil, fmt.Errorf("decode psk: %w", err)
+		}
+	} else if !hasUser {
+		return nil, ErrInvalidPSK
 	}
-	if userIDHex != "" || userSecretB64 != "" {
+	xPub, err := base64.StdEncoding.DecodeString(xPubB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode x25519_pub: %w", err)
+	}
+	pqPub, err := base64.StdEncoding.DecodeString(pqPubB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode mlkem_pub: %w", err)
+	}
+	if _, err := ecdh.X25519().NewPublicKey(xPub); err != nil {
+		return nil, fmt.Errorf("invalid x25519_pub: %w", err)
+	}
+	if _, err := mlkem.NewEncapsulationKey768(pqPub); err != nil {
+		return nil, fmt.Errorf("invalid mlkem_pub: %w", err)
+	}
+	pub := &PublicBundle{PSK: psk, X25519Pub: xPub, MLKEMPub: pqPub}
+	if hasUser {
 		uidRaw, err := hex.DecodeString(userIDHex)
 		if err != nil || len(uidRaw) != UserIDSize {
 			return nil, errors.New("mirage/crypto: invalid user_id_hex (must be 16 hex chars)")
@@ -242,8 +274,10 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 }
 
 // ClientStartHandshake builds a 1-RTT PQ-Hybrid (X25519 + ML-KEM-768) ClientInit message.
+// Uses per-user UserSecret in multi-user mode (Zero-Shared-PSK) or group PSK in single-user mode.
 func ClientStartHandshake(pub *PublicBundle, sessionID [SessionIDSize]byte, clientMeta []byte) ([]byte, *ClientHandshakeState, error) {
-	if len(pub.PSK) < 16 {
+	authSecret := pub.AuthKey()
+	if len(authSecret) < 16 {
 		return nil, nil, ErrInvalidPSK
 	}
 	cePriv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -265,10 +299,10 @@ func ClientStartHandshake(pub *PublicBundle, sessionID [SessionIDSize]byte, clie
 	ssPQ, ctPQ := ek.Encapsulate()
 
 	cePubBytes := cePriv.PublicKey().Bytes()
-	ikm := make([]byte, 0, len(dh1)+len(ssPQ)+len(pub.PSK))
+	ikm := make([]byte, 0, len(dh1)+len(ssPQ)+len(authSecret))
 	ikm = append(ikm, dh1...)
 	ikm = append(ikm, ssPQ...)
-	ikm = append(ikm, pub.PSK...)
+	ikm = append(ikm, authSecret...)
 
 	aad := make([]byte, 0, len(cePubBytes)+len(ctPQ))
 	aad = append(aad, cePubBytes...)
@@ -308,14 +342,23 @@ func ClientStartHandshake(pub *PublicBundle, sessionID [SessionIDSize]byte, clie
 		cePriv:   cePriv,
 		dh1:      dh1,
 		ssPQ:     ssPQ,
-		psk:      append([]byte(nil), pub.PSK...),
+		psk:      append([]byte(nil), authSecret...),
 		initWire: append([]byte(nil), wire...),
 	}
 	return wire, state, nil
 }
 
-// ServerProcessHandshake decapsulates ML-KEM-768, performs X25519 DH1+DH2 (PFS), derives SessionKeys, and produces ServerAccept.
+// ServerProcessHandshake processes a single-user (group PSK) handshake.
 func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []byte) ([]byte, *SessionKeys, [SessionIDSize]byte, []byte, error) {
+	return ServerProcessHandshakeWithAuth(id, id.PSK, initWire, serverMeta)
+}
+
+// ServerProcessHandshakeWithAuth decapsulates ML-KEM-768, performs X25519 DH1+DH2 (PFS), derives SessionKeys
+// bound to authSecret (per-user UserSecret in multi-user mode, or group PSK in single-user mode), and produces ServerAccept.
+func ServerProcessHandshakeWithAuth(id *ServerIdentity, authSecret []byte, initWire []byte, serverMeta []byte) ([]byte, *SessionKeys, [SessionIDSize]byte, []byte, error) {
+	if len(authSecret) < 16 {
+		authSecret = id.PSK
+	}
 	var sid [SessionIDSize]byte
 	if len(initWire) < handshakeInitMin {
 		return nil, nil, sid, nil, ErrMalformedHandshake
@@ -348,10 +391,10 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 		return nil, nil, sid, nil, ErrHandshakeAuth
 	}
 
-	ikm := make([]byte, 0, len(dh1)+len(ssPQ)+len(id.PSK))
+	ikm := make([]byte, 0, len(dh1)+len(ssPQ)+len(authSecret))
 	ikm = append(ikm, dh1...)
 	ikm = append(ikm, ssPQ...)
-	ikm = append(ikm, id.PSK...)
+	ikm = append(ikm, authSecret...)
 
 	aad := make([]byte, 0, len(cePubBytes)+len(ctPQ))
 	aad = append(aad, cePubBytes...)
@@ -387,11 +430,11 @@ func ServerProcessHandshake(id *ServerIdentity, initWire []byte, serverMeta []by
 	tHash.Write(sePubBytes)
 	transcript := tHash.Sum(nil)
 
-	masterIKM := make([]byte, 0, len(dh1)+len(dh2)+len(ssPQ)+len(id.PSK))
+	masterIKM := make([]byte, 0, len(dh1)+len(dh2)+len(ssPQ)+len(authSecret))
 	masterIKM = append(masterIKM, dh1...)
 	masterIKM = append(masterIKM, dh2...)
 	masterIKM = append(masterIKM, ssPQ...)
-	masterIKM = append(masterIKM, id.PSK...)
+	masterIKM = append(masterIKM, authSecret...)
 
 	master, err := hkdf.Key(sha3.New256, masterIKM, transcript, "mirage-v2-master", 32)
 	if err != nil {

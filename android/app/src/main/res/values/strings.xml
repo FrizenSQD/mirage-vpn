@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MIRAGE VPN</string>
+    <string name="mirage_subtitle">PQ X25519 + ML-KEM-768 · Zero-PSK · v4.0</string>
+    <string name="btn_connect">Подключиться</string>
+    <string name="btn_disconnect">Отключиться</string>
+    <string name="btn_connecting">Подключение…</string>
+    <string name="btn_paste">Вставить</string>
+    <string name="btn_save">Сохранить</string>
+    <string name="btn_check_ip">Проверить IP и задержку</string>
+    <string name="hint_mirage_link">Вставьте ссылку mirage://v1/... или JSON</string>
+    <string name="status_disconnected">Отключено</string>
+    <string name="status_connecting">Калибровка и PQ-подключение…</string>
+    <string name="status_connected">Защищено · MIRAGE активен</string>
+    <string name="notif_channel_name">MIRAGE VPN туннель</string>
+</resources>

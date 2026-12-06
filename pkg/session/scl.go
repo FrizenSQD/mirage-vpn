@@ -17,9 +17,10 @@ import (
 const (
 	// MaxChunkPayload keeps single SCL data frames well below Sub-16KB budgets.
 	MaxChunkPayload   = 2800
-	sendQueueCapacity = 1024
-	retransmitEvery   = 120 * time.Millisecond
-	retransmitRTO     = 350 * time.Millisecond
+	sendQueueCapacity = 4096
+	ctrlQueueCapacity = 4096
+	retransmitEvery   = 200 * time.Millisecond
+	retransmitRTO     = 800 * time.Millisecond
 	maxRetransmits    = 12
 )
 
@@ -29,17 +30,19 @@ var (
 )
 
 type queuedPacket struct {
+	msgID       uint64
 	seq         uint64
 	wire        []byte
 	requiresAck bool
 }
 
 type inFlightPacket struct {
-	id      uint64
-	plain   []byte // Re-sealed with a fresh Seq/Nonce on every retransmission (QUIC-style anti-DPI & replay safety)
-	seqs    []uint64
-	sentAt  time.Time
-	retries int
+	id         uint64
+	plain      []byte // Re-sealed with a fresh Seq/Nonce on every retransmission (QUIC-style anti-DPI & replay safety)
+	seqs       []uint64
+	sentAt     time.Time
+	dispatched bool // Only start RTO timer once actually popped by a carrier (prevents bufferbloat retransmit storms!)
+	retries    int
 }
 
 // Stats holds real-time counters for observability and adaptive scheduling.
@@ -71,7 +74,8 @@ type Session struct {
 	nextStreamID uint32
 	acceptCh     chan *Stream
 
-	// Outbound queue & reliability tracker.
+	// Outbound queues (high-priority non-blocking ctrlCh prevents IngestWirePacket <-> sendCh deadlocks!).
+	ctrlCh    chan queuedPacket
 	sendCh    chan queuedPacket
 	wakeupCh  chan struct{} // Event-driven wakeup for idle carriers (eliminates constant polling!)
 	inflightM sync.Mutex
@@ -118,7 +122,8 @@ func NewSession(id [mcrypto.SessionIDSize]byte, keys *mcrypto.SessionKeys, isCli
 		codec:        entropy.NewCodec(keys.EntropyKey),
 		streams:      make(map[uint32]*Stream),
 		nextStreamID: startID,
-		acceptCh:     make(chan *Stream, 64),
+		acceptCh:     make(chan *Stream, 512),
+		ctrlCh:       make(chan queuedPacket, ctrlQueueCapacity),
 		sendCh:       make(chan queuedPacket, sendQueueCapacity),
 		wakeupCh:     make(chan struct{}, 1),
 		inflight:     make(map[uint64]*inFlightPacket),
@@ -205,12 +210,12 @@ func (s *Session) WaitActivity(ctx context.Context, maxWait time.Duration) bool 
 
 // SendSessionClose notifies the peer that this session is terminating so server memory is freed immediately.
 func (s *Session) SendSessionClose() error {
-	return s.enqueueFrames(false, Frame{Type: FrameSessionClose})
+	return s.enqueueControl(false, Frame{Type: FrameSessionClose})
 }
 
 // SendASNReport transmits an anonymous per-ASN strategy report to the server (Collective blockcheck2).
 func (s *Session) SendASNReport(reportJSON []byte) error {
-	return s.enqueueFrames(true, Frame{
+	return s.enqueueControl(true, Frame{
 		Type:    FrameASNReport,
 		Payload: reportJSON,
 	})
@@ -218,7 +223,7 @@ func (s *Session) SendASNReport(reportJSON []byte) error {
 
 // PushMigrateHint (server -> client) delivers a ProbeSentinel early-warning migration hint before IP blocking.
 func (s *Session) PushMigrateHint(hintJSON []byte) error {
-	return s.enqueueFrames(true, Frame{
+	return s.enqueueControl(true, Frame{
 		Type:    FrameMigrateHint,
 		Payload: hintJSON,
 	})
@@ -284,7 +289,7 @@ func (s *Session) PushMorphPolicy(p shaper.MorphPolicy) error {
 		return err
 	}
 	s.UpdatePolicy(p)
-	return s.enqueueFrames(true, Frame{
+	return s.enqueueControl(true, Frame{
 		Type:    FrameMorphUpdate,
 		Payload: raw,
 	})
@@ -318,6 +323,16 @@ func (s *Session) SendDatagram(target string, payload []byte) error {
 }
 
 func (s *Session) enqueueFrames(requiresAck bool, frames ...Frame) error {
+	return s.enqueuePacket(requiresAck, false, frames...)
+}
+
+// enqueueControl pushes high-priority control frames (ACK, StreamOpenOK/Err, MorphUpdate, MigrateHint)
+// into ctrlCh WITHOUT EVER BLOCKING so IngestWirePacket can never deadlock against a full data sendCh!
+func (s *Session) enqueueControl(requiresAck bool, frames ...Frame) error {
+	return s.enqueuePacket(requiresAck, true, frames...)
+}
+
+func (s *Session) enqueuePacket(requiresAck bool, control bool, frames ...Frame) error {
 	select {
 	case <-s.closedCh:
 		return ErrSessionClosed
@@ -337,15 +352,17 @@ func (s *Session) enqueueFrames(requiresAck bool, frames ...Frame) error {
 		return err
 	}
 
+	var mid uint64
 	if requiresAck {
 		s.inflightM.Lock()
 		s.nextMsgID++
-		mid := s.nextMsgID
+		mid = s.nextMsgID
 		s.inflight[mid] = &inFlightPacket{
-			id:     mid,
-			plain:  plain,
-			seqs:   []uint64{seq},
-			sentAt: time.Now(),
+			id:         mid,
+			plain:      plain,
+			seqs:       []uint64{seq},
+			sentAt:     time.Now(),
+			dispatched: false,
 		}
 		s.seqToMsg[seq] = mid
 		s.inflightM.Unlock()
@@ -355,13 +372,39 @@ func (s *Session) enqueueFrames(requiresAck bool, frames ...Frame) error {
 	s.bytesSent.Add(uint64(len(wire)))
 	s.Touch()
 
+	qp := queuedPacket{msgID: mid, seq: seq, wire: wire, requiresAck: requiresAck}
+	if control {
+		select {
+		case s.ctrlCh <- qp:
+			s.notifyActivity()
+		case <-s.closedCh:
+			return ErrSessionClosed
+		default:
+			// Never block IngestWirePacket if ctrlCh is momentarily saturated; retransmitLoop recovers reliable frames.
+			s.notifyActivity()
+		}
+		return nil
+	}
+
 	select {
-	case s.sendCh <- queuedPacket{seq: seq, wire: wire, requiresAck: requiresAck}:
+	case s.sendCh <- qp:
 		s.notifyActivity()
 		return nil
 	case <-s.closedCh:
 		return ErrSessionClosed
 	}
+}
+
+func (s *Session) markDispatched(msgID uint64) {
+	if msgID == 0 {
+		return
+	}
+	s.inflightM.Lock()
+	if pkt, ok := s.inflight[msgID]; ok {
+		pkt.dispatched = true
+		pkt.sentAt = time.Now()
+	}
+	s.inflightM.Unlock()
 }
 
 func (s *Session) ackSeq(seq uint64) {
@@ -397,6 +440,10 @@ func (s *Session) retransmitLoop() {
 			var toResend []resendItem
 			s.inflightM.Lock()
 			for mid, pkt := range s.inflight {
+				// Only retransmit packets that were actually dispatched onto a carrier (prevents queue storm!).
+				if !pkt.dispatched {
+					continue
+				}
 				if now.Sub(pkt.sentAt) >= retransmitRTO {
 					if pkt.retries >= maxRetransmits {
 						for _, sq := range pkt.seqs {
@@ -430,7 +477,8 @@ func (s *Session) retransmitLoop() {
 				s.packetsSent.Add(1)
 				s.bytesSent.Add(uint64(len(freshWire)))
 				select {
-				case s.sendCh <- queuedPacket{seq: freshSeq, wire: freshWire, requiresAck: true}:
+				case s.ctrlCh <- queuedPacket{msgID: item.mid, seq: freshSeq, wire: freshWire, requiresAck: true}:
+					s.notifyActivity()
 				case <-s.closedCh:
 					return
 				default:
@@ -442,10 +490,11 @@ func (s *Session) retransmitLoop() {
 
 // HasPendingOutbound reports whether there are packets ready to be drained by a carrier.
 func (s *Session) HasPendingOutbound() bool {
-	return len(s.sendCh) > 0
+	return len(s.ctrlCh) > 0 || len(s.sendCh) > 0
 }
 
 // PopOutboundBatch pulls one or more sealed wire packets up to maxBytes for a carrier transport.
+// Always prioritizes ctrlCh (ACKs / StreamOpenOK / control frames) before data sendCh!
 func (s *Session) PopOutboundBatch(ctx context.Context, maxBytes int, wait time.Duration) ([][]byte, error) {
 	if maxBytes < 256 {
 		maxBytes = 256
@@ -453,35 +502,64 @@ func (s *Session) PopOutboundBatch(ctx context.Context, maxBytes int, wait time.
 	var batch [][]byte
 	total := 0
 
-	// Wait for the first packet up to wait duration.
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-
+	// Try immediate non-blocking ctrlCh first so ACKs/OpenOKs never wait behind bulk data.
+	var first queuedPacket
+	gotFirst := false
 	select {
-	case <-s.closedCh:
-		return nil, ErrSessionClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case pkt := <-s.sendCh:
-		batch = append(batch, pkt.wire)
-		total += len(pkt.wire)
-	case <-timer.C:
-		return nil, nil
+	case first = <-s.ctrlCh:
+		gotFirst = true
+	default:
 	}
 
-	// Greedily collect additional queued packets that fit inside the carrier's Sub-16KB budget.
+	if !gotFirst {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-s.closedCh:
+			return nil, ErrSessionClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case first = <-s.ctrlCh:
+			gotFirst = true
+		case first = <-s.sendCh:
+			gotFirst = true
+		case <-timer.C:
+			return nil, nil
+		}
+	}
+
+	s.markDispatched(first.msgID)
+	batch = append(batch, first.wire)
+	total += len(first.wire)
+
+	// Greedily collect additional queued packets (ctrlCh first, then sendCh) within maxBytes.
 	for total < maxBytes {
+		select {
+		case pkt := <-s.ctrlCh:
+			if total+len(pkt.wire) > maxBytes {
+				select {
+				case s.ctrlCh <- pkt:
+				default:
+				}
+				return batch, nil
+			}
+			s.markDispatched(pkt.msgID)
+			batch = append(batch, pkt.wire)
+			total += len(pkt.wire)
+			continue
+		default:
+		}
+
 		select {
 		case pkt := <-s.sendCh:
 			if total+len(pkt.wire) > maxBytes {
-				// Put back? Instead, keep a single lookahead or accept slightly over only if empty.
-				// Re-enqueue non-blocking to preserve strict carrier byte cap!
 				select {
 				case s.sendCh <- pkt:
 				default:
 				}
 				return batch, nil
 			}
+			s.markDispatched(pkt.msgID)
 			batch = append(batch, pkt.wire)
 			total += len(pkt.wire)
 		default:
@@ -493,14 +571,22 @@ func (s *Session) PopOutboundBatch(ctx context.Context, maxBytes int, wait time.
 
 // IngestWirePacket authenticates, decrypts, and dispatches an incoming wire packet from ANY carrier.
 func (s *Session) IngestWirePacket(wire []byte) error {
+	_, _, err := s.IngestWirePacketDetailed(wire)
+	return err
+}
+
+// IngestWirePacketDetailed authenticates, decrypts, and dispatches an incoming wire packet,
+// returning (accepted=true, isReplay=false, err=nil) ONLY for genuine, non-replayed packets.
+// Transports such as UDPCPSServer MUST verify accepted && !isReplay before updating peer return addresses!
+func (s *Session) IngestWirePacketDetailed(wire []byte) (accepted bool, isReplay bool, err error) {
 	plain, seq, _, flags, err := s.cipher.OpenPacket(wire)
 	if err != nil {
 		if errors.Is(err, mcrypto.ErrReplayDetected) {
-			// Duplicate from retransmission or multi-carrier overlap: ACK again and ignore cleanly.
-			_ = s.enqueueFrames(false, Frame{Type: FrameAck, SeqOrOffset: seq})
-			return nil
+			// Duplicate from retransmission or multi-carrier overlap: ACK again (non-blocking) and ignore cleanly.
+			_ = s.enqueueControl(false, Frame{Type: FrameAck, SeqOrOffset: seq})
+			return false, true, nil
 		}
-		return err
+		return false, false, err
 	}
 
 	s.packetsRecv.Add(1)
@@ -509,12 +595,12 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 
 	frames, err := UnmarshalFrames(plain)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	if flags&0x01 != 0 {
-		// Acknowledge reliable packet (fire-and-forget ACK frame).
-		_ = s.enqueueFrames(false, Frame{Type: FrameAck, SeqOrOffset: seq})
+		// Acknowledge reliable packet via non-blocking high-priority ctrlCh.
+		_ = s.enqueueControl(false, Frame{Type: FrameAck, SeqOrOffset: seq})
 	}
 
 	for _, f := range frames {
@@ -542,7 +628,7 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 			s.refreshCodec()
 
 		case FramePing:
-			_ = s.enqueueFrames(false, Frame{Type: FramePong, SeqOrOffset: f.SeqOrOffset})
+			_ = s.enqueueControl(false, Frame{Type: FramePong, SeqOrOffset: f.SeqOrOffset})
 
 		case FramePong:
 
@@ -560,11 +646,19 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 		case FrameStreamOpen:
 			target := string(f.Payload)
 			st := s.getOrCreateStream(f.StreamID, target, true)
-			_ = s.enqueueFrames(true, Frame{Type: FrameStreamOpenOK, StreamID: f.StreamID})
+			_ = s.enqueueControl(true, Frame{Type: FrameStreamOpenOK, StreamID: f.StreamID})
 			if st != nil {
 				select {
 				case s.acceptCh <- st:
 				case <-s.closedCh:
+				default:
+					// Protect IngestWirePacket from blocking if accept queue is full.
+					go func(stream *Stream) {
+						select {
+						case s.acceptCh <- stream:
+						case <-s.closedCh:
+						}
+					}(st)
 				}
 			}
 
@@ -628,7 +722,7 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 			}
 		}
 	}
-	return nil
+	return true, false, nil
 }
 
 func (s *Session) getOrCreateStream(id uint32, target string, remoteInitiated bool) *Stream {
@@ -645,7 +739,7 @@ func (s *Session) getOrCreateStream(id uint32, target string, remoteInitiated bo
 // SendStreamOpenError rejects an incoming stream (e.g. blocked by SSRF policy) with an explicit error frame.
 func (s *Session) SendStreamOpenError(streamID uint32, reason string) error {
 	s.removeStream(streamID)
-	return s.enqueueFrames(true, Frame{
+	return s.enqueueControl(true, Frame{
 		Type:     FrameStreamOpenErr,
 		StreamID: streamID,
 		Payload:  []byte(reason),

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mirage_screen_bg">#F4F7FA</color>
+    <color name="mirage_card_bg">#FFFFFF</color>
+    <color name="mirage_card_stroke">#D8E1EC</color>
+    <color name="mirage_accent">#0B63CE</color>
+    <color name="mirage_accent_on">#FFFFFF</color>
+    <color name="mirage_connected">#0F8A5F</color>
+    <color name="mirage_connecting">#C27803</color>
+    <color name="mirage_danger">#C62828</color>
+    <color name="mirage_text_primary">#0F172A</color>
+    <color name="mirage_text_secondary">#475569</color>
+    <color name="mirage_log_bg">#0F172A</color>
+    <color name="mirage_log_text">#D1FAE5</color>
+    <color name="mirage_launcher_bg">#0B132B</color>
+</resources>

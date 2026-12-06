@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -23,7 +24,9 @@ import (
 // ServerConfig configures a hardened multi-carrier MIRAGE v3 server daemon.
 type ServerConfig struct {
 	Identity              mcrypto.IdentityConfig `json:"identity"`
-	Users                 []mcrypto.UserConfig   `json:"users,omitempty"` // Multi-user registry with instant revocation
+	Users                 []mcrypto.UserConfig   `json:"users,omitempty"`      // Multi-user registry with instant revocation
+	UsersFile             string                 `json:"users_file,omitempty"` // Optional dedicated JSON file for persistent Admin API add/revoke
+	ConfigPath            string                 `json:"-"`                    // Automatically set by CLI (-c) to persist Admin API changes to server.json
 	HTTPListen            string                 `json:"http_listen"`
 	TLSListen             string                 `json:"tls_listen"`
 	H2Listen              string                 `json:"h2_listen,omitempty"` // HTTP/2 CDN-compatible listener
@@ -55,6 +58,9 @@ type Server struct {
 	H2         *carrier.H2Server
 	UDP        *carrier.UDPCPSServer
 	Logger     *log.Logger
+
+	persistMu sync.Mutex
+	udpSem    chan struct{}
 }
 
 func selectPolicy(preset string) shaper.MorphPolicy {
@@ -96,6 +102,7 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 		DialPolicy: dp,
 		ASNOracle:  telemetry.NewASNOracle(2), // Quorum=2 + 1 vote/reporter anti-poisoning!
 		Logger:     logger,
+		udpSem:     make(chan struct{}, 256), // Bounds concurrent outbound UDP goroutines (D2 DoS defense)
 	}
 	srv.Store = carrier.NewSessionStoreWithLimits(id, pol, idleTimeout, maxSess, func(sess *session.Session) {
 		srv.handleSession(context.Background(), sess)
@@ -106,6 +113,17 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	if len(cfg.Users) > 0 {
 		if err := srv.Store.Users.LoadUsers(cfg.Users); err != nil {
 			return nil, fmt.Errorf("load users: %w", err)
+		}
+	}
+	if cfg.UsersFile != "" {
+		if raw, err := os.ReadFile(cfg.UsersFile); err == nil && len(raw) > 0 {
+			var persisted []mcrypto.UserConfig
+			if jErr := json.Unmarshal(raw, &persisted); jErr != nil {
+				return nil, fmt.Errorf("parse users_file %s: %w", cfg.UsersFile, jErr)
+			}
+			if err := srv.Store.Users.LoadUsers(persisted); err != nil {
+				return nil, fmt.Errorf("load users_file %s: %w", cfg.UsersFile, err)
+			}
 		}
 	}
 	srv.Sentinel = sentinel.New(sentinel.DefaultConfig(cfg.BackupEndpoints, cfg.BackupDomains), func(hint sentinel.MigrateHint) {
@@ -170,18 +188,28 @@ func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, rep
 func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
 	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
 	sess.SetOnDatagram(func(target string, payload []byte) {
-		conn, err := s.DialPolicy.DialContext(ctx, "udp", target)
-		if err != nil {
-			s.Logger.Printf("[mirage-server] UDP dial %s denied/failed: %v", target, err)
+		dataCopy := append([]byte(nil), payload...)
+		select {
+		case s.udpSem <- struct{}{}:
+		default:
+			// Bounded concurrency: shed excess UDP floods rather than exhausting goroutines.
 			return
 		}
-		defer conn.Close()
-		_, _ = conn.Write(payload)
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		buf := make([]byte, 4096)
-		if n, err := conn.Read(buf); err == nil && n > 0 {
-			_ = sess.SendDatagram(target, buf[:n])
-		}
+		go func(dst string, data []byte) {
+			defer func() { <-s.udpSem }()
+			conn, err := s.DialPolicy.DialContext(ctx, "udp", dst)
+			if err != nil {
+				s.Logger.Printf("[mirage-server] UDP dial %s denied/failed: %v", dst, err)
+				return
+			}
+			defer conn.Close()
+			_, _ = conn.Write(data)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 4096)
+			if n, err := conn.Read(buf); err == nil && n > 0 {
+				_ = sess.SendDatagram(dst, buf[:n])
+			}
+		}(target, dataCopy)
 	})
 
 	for {

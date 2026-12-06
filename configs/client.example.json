@@ -1,12 +1,19 @@
 {
   "local_proxy": "127.0.0.1:1080",
-  "carrier_mode": "tls-mimic",
+  "carrier_mode": "h2",
   "server_addr": "your-real-domain.example:443",
+  "relays": [],
   "downlink_addr": "",
   "fallback_tcp": "your-real-domain.example:443",
   "decoy_host": "your-real-domain.example",
+  "decoy_hosts": [
+    "api.your-real-domain.example",
+    "cdn.your-real-domain.example",
+    "static.your-real-domain.example"
+  ],
   "tls_fingerprint": "chrome",
   "tls_insecure": false,
+  "use_zapret2": true,
   "evade_16kb": false,
   "workers": 4,
   "psk": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",

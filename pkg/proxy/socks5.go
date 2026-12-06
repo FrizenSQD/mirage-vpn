@@ -15,14 +15,22 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/session"
 )
 
-// LocalProxy accepts both SOCKS5 (RFC 1928) and HTTP CONNECT on a single local port
-// and tunnels every connection over a socket-independent MIRAGE SCL Session.
+// LocalProxy accepts both SOCKS5 (RFC 1928: TCP CONNECT + UDP ASSOCIATE!) and HTTP CONNECT
+// on a single local port and tunnels all connections over a socket-independent MIRAGE SCL Session.
 type LocalProxy struct {
 	Session *session.Session
+
+	udpMu      sync.RWMutex
+	udpRelays  map[string]*socks5UDPRelay // target -> active relay
 }
 
 func NewLocalProxy(sess *session.Session) *LocalProxy {
-	return &LocalProxy{Session: sess}
+	lp := &LocalProxy{
+		Session:   sess,
+		udpRelays: make(map[string]*socks5UDPRelay),
+	}
+	sess.SetOnDatagram(lp.dispatchIncomingDatagram)
+	return lp
 }
 
 func (p *LocalProxy) Serve(ctx context.Context, ln net.Listener) error {
@@ -59,7 +67,6 @@ func (p *LocalProxy) handleClient(ctx context.Context, conn net.Conn) {
 }
 
 func (p *LocalProxy) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.Reader) {
-	// Greeting: VER(1) NMETHODS(1) METHODS(NMETHODS)
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(br, hdr); err != nil || hdr[0] != 0x05 {
 		return
@@ -68,20 +75,15 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
-	// Select No-Auth (0x00).
 	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
 		return
 	}
 
-	// Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
 	reqHdr := make([]byte, 4)
 	if _, err := io.ReadFull(br, reqHdr); err != nil || reqHdr[0] != 0x05 {
 		return
 	}
-	if reqHdr[1] != 0x01 { // Only CONNECT (TCP) supported on stream port
-		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
+	cmd := reqHdr[1]
 
 	var host string
 	switch reqHdr[3] {
@@ -118,18 +120,188 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.
 	port := binary.BigEndian.Uint16(portBuf[:])
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
-	st, err := p.Session.OpenStream(ctx, target)
-	if err != nil {
-		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	defer st.Close()
+	switch cmd {
+	case 0x01: // TCP CONNECT
+		st, err := p.Session.OpenStream(ctx, target)
+		if err != nil {
+			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		defer st.Close()
+		if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+			return
+		}
+		pipeBiDir(conn, br, st)
 
-	// Success reply.
-	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+	case 0x03: // RFC 1928 UDP ASSOCIATE (tunnels DNS, VoIP, gaming & QUIC datagrams over MIRAGE SCL!)
+		p.handleSOCKS5UDPAssociate(ctx, conn)
+
+	default:
+		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	}
+}
+
+type socks5UDPRelay struct {
+	udpConn    *net.UDPConn
+	clientMu   sync.RWMutex
+	clientAddr *net.UDPAddr
+}
+
+func (p *LocalProxy) handleSOCKS5UDPAssociate(ctx context.Context, tcpCtrl net.Conn) {
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	pipeBiDir(conn, br, st)
+	defer udpConn.Close()
+
+	bindAddr := udpConn.LocalAddr().(*net.UDPAddr)
+	ip4 := bindAddr.IP.To4()
+	reply := []byte{
+		0x05, 0x00, 0x00, 0x01,
+		ip4[0], ip4[1], ip4[2], ip4[3],
+		byte(bindAddr.Port >> 8), byte(bindAddr.Port),
+	}
+	if _, err := tcpCtrl.Write(reply); err != nil {
+		return
+	}
+
+	relay := &socks5UDPRelay{udpConn: udpConn}
+	var ownedTargets []string
+	var ownMu sync.Mutex
+
+	defer func() {
+		p.udpMu.Lock()
+		for _, t := range ownedTargets {
+			if p.udpRelays[t] == relay {
+				delete(p.udpRelays, t)
+			}
+		}
+		p.udpMu.Unlock()
+	}()
+
+	// Per RFC 1928 §7: UDP association terminates when the TCP control connection closes.
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_, _ = io.Copy(io.Discard, tcpCtrl)
+		_ = udpConn.Close()
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		n, cliAddr, rErr := udpConn.ReadFromUDP(buf)
+		if rErr != nil {
+			return
+		}
+		target, payload, pErr := parseSOCKS5UDPPacket(buf[:n])
+		if pErr != nil {
+			continue
+		}
+		relay.clientMu.Lock()
+		relay.clientAddr = cliAddr
+		relay.clientMu.Unlock()
+
+		p.udpMu.Lock()
+		p.udpRelays[target] = relay
+		p.udpMu.Unlock()
+
+		ownMu.Lock()
+		ownedTargets = append(ownedTargets, target)
+		ownMu.Unlock()
+
+		_ = p.Session.SendDatagram(target, payload)
+		select {
+		case <-ctx.Done():
+			return
+		case <-doneCh:
+			return
+		default:
+		}
+	}
+}
+
+func (p *LocalProxy) dispatchIncomingDatagram(target string, payload []byte) {
+	p.udpMu.RLock()
+	relay := p.udpRelays[target]
+	p.udpMu.RUnlock()
+	if relay == nil {
+		return
+	}
+	relay.clientMu.RLock()
+	cliAddr := relay.clientAddr
+	relay.clientMu.RUnlock()
+	if cliAddr == nil {
+		return
+	}
+	pkt, err := buildSOCKS5UDPPacket(target, payload)
+	if err != nil {
+		return
+	}
+	_, _ = relay.udpConn.WriteToUDP(pkt, cliAddr)
+}
+
+func parseSOCKS5UDPPacket(b []byte) (target string, payload []byte, err error) {
+	if len(b) < 7 || b[0] != 0 || b[1] != 0 || b[2] != 0 { // RSV=0, FRAG=0 (no fragmentation)
+		return "", nil, errors.New("invalid socks5 udp header")
+	}
+	var host string
+	off := 4
+	switch b[3] {
+	case 0x01: // IPv4
+		if len(b) < off+6 {
+			return "", nil, errors.New("short ipv4 udp packet")
+		}
+		host = net.IP(b[off : off+4]).String()
+		off += 4
+	case 0x03: // Domain
+		dlen := int(b[off])
+		off++
+		if len(b) < off+dlen+2 {
+			return "", nil, errors.New("short domain udp packet")
+		}
+		host = string(b[off : off+dlen])
+		off += dlen
+	case 0x04: // IPv6
+		if len(b) < off+18 {
+			return "", nil, errors.New("short ipv6 udp packet")
+		}
+		host = net.IP(b[off : off+16]).String()
+		off += 16
+	default:
+		return "", nil, errors.New("unsupported socks5 udp atyp")
+	}
+	port := binary.BigEndian.Uint16(b[off : off+2])
+	off += 2
+	return net.JoinHostPort(host, strconv.Itoa(int(port))), b[off:], nil
+}
+
+func buildSOCKS5UDPPacket(target string, payload []byte) ([]byte, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, 10+len(host)+len(payload))
+	out = append(out, 0x00, 0x00, 0x00) // RSV(2) + FRAG(1)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			out = append(out, 0x01)
+			out = append(out, ip4...)
+		} else {
+			out = append(out, 0x04)
+			out = append(out, ip.To16()...)
+		}
+	} else {
+		out = append(out, 0x03, byte(len(host)))
+		out = append(out, []byte(host)...)
+	}
+	out = append(out, byte(port>>8), byte(port))
+	out = append(out, payload...)
+	return out, nil
 }
 
 func (p *LocalProxy) handleHTTPConnect(ctx context.Context, conn net.Conn, br *bufio.Reader) {
@@ -176,7 +348,7 @@ func pipeBiDir(conn net.Conn, br *bufio.Reader, st *session.Stream) {
 	wg.Wait()
 }
 
-// DialSOCKS5 is a helper used by tests and CLI tools to open a tunneled TCP stream via LocalProxy.
+// DialSOCKS5 opens a tunneled TCP stream via LocalProxy.
 func DialSOCKS5(proxyAddr, targetAddr string) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
@@ -190,7 +362,6 @@ func DialSOCKS5(proxyAddr, targetAddr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Greeting
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -200,7 +371,6 @@ func DialSOCKS5(proxyAddr, targetAddr string) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, errors.New("socks5 auth rejected")
 	}
-	// CONNECT request (Domain type 0x03)
 	req := make([]byte, 0, 7+len(host))
 	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
 	req = append(req, []byte(host)...)
@@ -214,7 +384,6 @@ func DialSOCKS5(proxyAddr, targetAddr string) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("socks5 connect failed: status=%d err=%v", rHdr[1], err)
 	}
-	// Drain BND.ADDR + BND.PORT
 	switch rHdr[3] {
 	case 0x01:
 		_, _ = io.CopyN(io.Discard, conn, 6)
@@ -226,4 +395,34 @@ func DialSOCKS5(proxyAddr, targetAddr string) (net.Conn, error) {
 		_, _ = io.CopyN(io.Discard, conn, int64(lb[0])+2)
 	}
 	return conn, nil
+}
+
+// AssociateSOCKS5UDP opens an RFC 1928 UDP ASSOCIATE relay on LocalProxy and returns (tcpCtrl, udpRelayAddr).
+func AssociateSOCKS5UDP(proxyAddr string) (net.Conn, *net.UDPAddr, error) {
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	var gResp [2]byte
+	if _, err := io.ReadFull(conn, gResp[:]); err != nil || gResp[1] != 0x00 {
+		_ = conn.Close()
+		return nil, nil, errors.New("socks5 auth failed")
+	}
+	// CMD=0x03 (UDP ASSOCIATE), 0.0.0.0:0
+	if _, err := conn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	var resp [10]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil || resp[1] != 0x00 || resp[3] != 0x01 {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("socks5 udp associate failed: rep=%d err=%v", resp[1], err)
+	}
+	ip := net.IPv4(resp[4], resp[5], resp[6], resp[7])
+	port := int(binary.BigEndian.Uint16(resp[8:10]))
+	return conn, &net.UDPAddr{IP: ip, Port: port}, nil
 }

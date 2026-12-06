@@ -6,8 +6,10 @@
     "x25519_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT",
     "mlkem_pub": "REPLACE_WITH_MIRAGE_KEYGEN_OUTPUT"
   },
+  "users": [],
   "http_listen": "",
   "tls_listen": "0.0.0.0:443",
+  "h2_listen": "0.0.0.0:8443",
   "udp_listen": "0.0.0.0:443",
   "decoy_addr": "127.0.0.1:8081",
   "sni_host": "your-real-domain.example",
@@ -17,5 +19,11 @@
   "allow_private_targets": false,
   "session_idle_timeout_sec": 300,
   "max_sessions": 4096,
+  "backup_endpoints": [
+    "backup-relay.example:443"
+  ],
+  "backup_domains": [
+    "static-backup.example"
+  ],
   "policy_preset": "default"
 }

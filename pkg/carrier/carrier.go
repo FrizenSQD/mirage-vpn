@@ -34,11 +34,13 @@ const (
 type SessionStore struct {
 	mu            sync.RWMutex
 	Identity      *mcrypto.ServerIdentity
+	Users         *mcrypto.UserRegistry // Optional multi-user registry with per-user revocation
 	ReplayCache   *mcrypto.ReplayCache
 	DefaultPolicy shaper.MorphPolicy
 	IdleTimeout   time.Duration
 	MaxSessions   int
 	byID          map[[mcrypto.SessionIDSize]byte]*session.Session
+	sessionUser   map[[mcrypto.SessionIDSize]byte][mcrypto.UserIDSize]byte
 	OnNewSession  func(s *session.Session)
 
 	evictedCount atomic.Uint64
@@ -70,11 +72,65 @@ func NewSessionStoreWithLimits(
 		IdleTimeout:   idleTimeout,
 		MaxSessions:   maxSessions,
 		byID:          make(map[[mcrypto.SessionIDSize]byte]*session.Session),
+		sessionUser:   make(map[[mcrypto.SessionIDSize]byte][mcrypto.UserIDSize]byte),
 		OnNewSession:  onNew,
 		stopCh:        make(chan struct{}),
 	}
 	go st.reaperLoop()
 	return st
+}
+
+// VerifyStealthAccess validates either a 40-byte multi-user token (with instant revocation)
+// or a 32-byte group PSK token (when Users registry is empty or not strictly enforced).
+func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now time.Time) bool {
+	if len(token) == mcrypto.UserStealthTokenSize && st.Users != nil {
+		_, ok, _ := mcrypto.VerifyUserStealthToken(st.Identity.PSK, st.Users, carrierTag, token, now, st.ReplayCache)
+		return ok
+	}
+	if len(token) == mcrypto.StealthTokenSize {
+		return mcrypto.VerifyStealthToken(st.Identity.PSK, carrierTag, token, now, st.ReplayCache)
+	}
+	return false
+}
+
+// RevokeUser revokes the user in UserRegistry and immediately terminates all their active sessions.
+func (st *SessionStore) RevokeUser(uid [mcrypto.UserIDSize]byte) int {
+	if st.Users != nil {
+		_ = st.Users.Revoke(uid)
+	}
+	var killed []*session.Session
+	st.mu.Lock()
+	for sid, owner := range st.sessionUser {
+		if owner == uid {
+			if s, ok := st.byID[sid]; ok {
+				killed = append(killed, s)
+				delete(st.byID, sid)
+			}
+			delete(st.sessionUser, sid)
+		}
+	}
+	st.mu.Unlock()
+	for _, s := range killed {
+		_ = s.Close()
+	}
+	return len(killed)
+}
+
+// BroadcastMigrateHint pushes a ProbeSentinel early-warning migration notice to all active sessions.
+func (st *SessionStore) BroadcastMigrateHint(hintJSON []byte) int {
+	st.mu.RLock()
+	active := make([]*session.Session, 0, len(st.byID))
+	for _, s := range st.byID {
+		active = append(active, s)
+	}
+	st.mu.RUnlock()
+	pushed := 0
+	for _, s := range active {
+		if err := s.PushMigrateHint(hintJSON); err == nil {
+			pushed++
+		}
+	}
+	return pushed
 }
 
 func (st *SessionStore) reaperLoop() {
@@ -132,9 +188,9 @@ func (st *SessionStore) Get(sid [mcrypto.SessionIDSize]byte) *session.Session {
 }
 
 func (st *SessionStore) Put(s *session.Session) {
-	s.OnSessionClose = func() {
+	s.SetOnSessionClose(func() {
 		st.Delete(s.ID)
-	}
+	})
 
 	var victim *session.Session
 	st.mu.Lock()

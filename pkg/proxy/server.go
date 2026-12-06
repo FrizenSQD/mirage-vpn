@@ -13,34 +13,43 @@ import (
 
 	"github.com/mirage-vpn/mirage/pkg/carrier"
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
+	"github.com/mirage-vpn/mirage/pkg/sentinel"
 	"github.com/mirage-vpn/mirage/pkg/session"
 	"github.com/mirage-vpn/mirage/pkg/shaper"
+	"github.com/mirage-vpn/mirage/pkg/telemetry"
 )
 
-// ServerConfig configures a hardened multi-carrier MIRAGE server daemon.
+// ServerConfig configures a hardened multi-carrier MIRAGE v3 server daemon.
 type ServerConfig struct {
-	Identity               mcrypto.IdentityConfig `json:"identity"`
-	HTTPListen             string                 `json:"http_listen"`
-	TLSListen              string                 `json:"tls_listen"`
-	UDPListen              string                 `json:"udp_listen"`
-	DecoyAddr              string                 `json:"decoy_addr"`
-	SNIHost                string                 `json:"sni_host"`
-	TLSCertFile            string                 `json:"tls_cert_file"`
-	TLSKeyFile             string                 `json:"tls_key_file"`
-	AllowSelfSigned        bool                   `json:"allow_self_signed"`          // MUST be false in production!
-	AllowPrivateTargets    bool                   `json:"allow_private_targets"`      // SSRF protection: false by default!
-	SessionIdleTimeoutSec  int                    `json:"session_idle_timeout_sec"`   // default 300s
-	MaxSessions            int                    `json:"max_sessions"`               // default 4096
-	PolicyPreset           string                 `json:"policy_preset"`              // default | aggressive | low-entropy | tls
+	Identity              mcrypto.IdentityConfig `json:"identity"`
+	Users                 []mcrypto.UserConfig   `json:"users,omitempty"` // Multi-user registry with instant revocation
+	HTTPListen            string                 `json:"http_listen"`
+	TLSListen             string                 `json:"tls_listen"`
+	H2Listen              string                 `json:"h2_listen,omitempty"` // HTTP/2 CDN-compatible listener
+	UDPListen             string                 `json:"udp_listen"`
+	DecoyAddr             string                 `json:"decoy_addr"`
+	SNIHost               string                 `json:"sni_host"`
+	TLSCertFile           string                 `json:"tls_cert_file"`
+	TLSKeyFile            string                 `json:"tls_key_file"`
+	AllowSelfSigned       bool                   `json:"allow_self_signed"`
+	AllowPrivateTargets   bool                   `json:"allow_private_targets"`
+	SessionIdleTimeoutSec int                    `json:"session_idle_timeout_sec"`
+	MaxSessions           int                    `json:"max_sessions"`
+	BackupEndpoints       []string               `json:"backup_endpoints,omitempty"` // For ProbeSentinel proactive migration
+	BackupDomains         []string               `json:"backup_domains,omitempty"`
+	PolicyPreset          string                 `json:"policy_preset"`
 }
 
-// Server orchestrates all incoming carriers and forwards validated SCL streams/datagrams to real destinations.
+// Server orchestrates all incoming carriers, ProbeSentinel early warning, ASNOracle, and SSRF-safe egress.
 type Server struct {
 	Config     ServerConfig
 	DialPolicy DialPolicy
 	Store      *carrier.SessionStore
+	Sentinel   *sentinel.ProbeSentinel
+	ASNOracle  *telemetry.ASNOracle
 	HTTP       *carrier.Sub16KHTTPServer
 	TLS        *carrier.TLSMimicServer
+	H2         *carrier.H2Server
 	UDP        *carrier.UDPCPSServer
 	Logger     *log.Logger
 }
@@ -82,17 +91,48 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	srv := &Server{
 		Config:     cfg,
 		DialPolicy: dp,
+		ASNOracle:  telemetry.NewASNOracle(),
 		Logger:     logger,
 	}
 	srv.Store = carrier.NewSessionStoreWithLimits(id, pol, idleTimeout, maxSess, func(sess *session.Session) {
 		srv.handleSession(context.Background(), sess)
+	})
+	if len(cfg.Users) > 0 {
+		reg := mcrypto.NewUserRegistry()
+		if err := reg.LoadUsers(cfg.Users); err != nil {
+			return nil, fmt.Errorf("load users: %w", err)
+		}
+		srv.Store.Users = reg
+	}
+	srv.Sentinel = sentinel.New(sentinel.DefaultConfig(cfg.BackupEndpoints, cfg.BackupDomains), func(hint sentinel.MigrateHint) {
+		logger.Printf("[mirage-sentinel] ALERT (%s): %d probes from %d IPs -> broadcasting FrameMigrateHint!",
+			hint.ThreatLevel, hint.ObservedProbes, hint.DistinctProbers)
+		if raw, err := hint.Marshal(); err == nil {
+			srv.Store.BroadcastMigrateHint(raw)
+		}
 	})
 	return srv, nil
 }
 
 func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
 	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
-	sess.OnDatagram = func(target string, payload []byte) {
+	sess.SetOnASNReport(func(raw []byte) {
+		rep, err := telemetry.UnmarshalASNReport(raw)
+		if err != nil {
+			return
+		}
+		s.ASNOracle.Ingest(rep)
+		if rec, ok := s.ASNOracle.Recommend(rep.ASN); ok && rec.EstimatedDownLimit > 0 {
+			cur := sess.Policy()
+			safeMax := int(float64(rec.EstimatedDownLimit) * 0.80)
+			if safeMax >= 4500 && safeMax < cur.CarrierByteBudgetMax {
+				cur.CarrierByteBudgetMax = safeMax
+				cur.CarrierByteBudgetMin = int(float64(safeMax) * 0.65)
+				_ = sess.PushMorphPolicy(cur)
+			}
+		}
+	})
+	sess.SetOnDatagram(func(target string, payload []byte) {
 		conn, err := s.DialPolicy.DialContext(ctx, "udp", target)
 		if err != nil {
 			s.Logger.Printf("[mirage-server] UDP dial %s denied/failed: %v", target, err)
@@ -105,7 +145,7 @@ func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
 		if n, err := conn.Read(buf); err == nil && n > 0 {
 			_ = sess.SendDatagram(target, buf[:n])
 		}
-	}
+	})
 
 	for {
 		st, err := sess.AcceptStream(ctx)
@@ -155,6 +195,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("listen http %s: %w", s.Config.HTTPListen, err)
 		}
 		s.HTTP = carrier.NewSub16KHTTPServer(s.Store, s.Config.DecoyAddr)
+		s.HTTP.Sentinel = s.Sentinel
 		s.Logger.Printf("[mirage-server] sub16k-http listening on %s (decoy=%q, ssrf_block=%v)",
 			ln.Addr(), s.Config.DecoyAddr, !s.DialPolicy.AllowPrivateAndLoopback)
 		wg.Add(1)
@@ -189,11 +230,44 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("listen tls %s: %w", s.Config.TLSListen, err)
 		}
 		s.TLS = carrier.NewTLSMimicServer(s.Store, s.Config.DecoyAddr, cert)
+		s.TLS.Inner.Sentinel = s.Sentinel
 		s.Logger.Printf("[mirage-server] tls-mimic listening on %s", ln.Addr())
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if err := s.TLS.Serve(ctx, ln); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
+	if s.Config.H2Listen != "" {
+		var cert tls.Certificate
+		var err error
+		if s.Config.TLSCertFile != "" && s.Config.TLSKeyFile != "" {
+			cert, err = tls.LoadX509KeyPair(s.Config.TLSCertFile, s.Config.TLSKeyFile)
+		} else if s.Config.AllowSelfSigned {
+			host := s.Config.SNIHost
+			if host == "" {
+				host = "cdn.edge-metrics.net"
+			}
+			cert, err = carrier.GenerateSelfSignedCert(host)
+		} else {
+			return errors.New("mirage/server: h2_listen requires valid tls_cert_file and tls_key_file")
+		}
+		if err != nil {
+			return fmt.Errorf("h2 tls cert: %w", err)
+		}
+		ln, err := net.Listen("tcp", s.Config.H2Listen)
+		if err != nil {
+			return fmt.Errorf("listen h2 %s: %w", s.Config.H2Listen, err)
+		}
+		s.H2 = carrier.NewH2Server(s.Store, cert, s.Sentinel)
+		s.Logger.Printf("[mirage-server] h2-utls (HTTP/2 CDN-compatible) listening on %s", ln.Addr())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.H2.Serve(ctx, ln); err != nil {
 				errCh <- err
 			}
 		}()

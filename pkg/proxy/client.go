@@ -13,22 +13,25 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/session"
 )
 
-// ClientConfig configures a MIRAGE VPN client daemon with SOCKS5/HTTP proxy, uTLS browser fingerprints,
-// adaptive Keep-Alive / Sub-16KB evasion, and AutoCircular fallback.
+// ClientConfig configures a MIRAGE v3 client daemon with SOCKS5 (TCP + UDP ASSOCIATE) / HTTP proxy,
+// uTLS browser fingerprints, HTTP/2 CDN mode, multi-path blind relays, and Zapret 2.0 cooperation.
 type ClientConfig struct {
-	LocalProxy     string `json:"local_proxy"`     // e.g. "127.0.0.1:1080"
-	CarrierMode    string `json:"carrier_mode"`    // tls-mimic (recommended) | sub16k-http | udp-cps | split-asym | auto
-	ServerAddr     string `json:"server_addr"`     // primary endpoint
-	DownlinkAddr   string `json:"downlink_addr"`   // optional separate downlink endpoint for split-asym
-	FallbackTCP    string `json:"fallback_tcp"`    // TCP fallback when udp-cps is blocked
-	DecoyHost      string `json:"decoy_host"`      // SNI / HTTP Host
-	TLSFingerprint string `json:"tls_fingerprint"` // chrome | firefox | ios | safari | randomized (powered by uTLS!)
-	TLSInsecure    bool   `json:"tls_insecure"`
-	Evade16KB      *bool  `json:"evade_16kb"` // nil/true = strict <16KB; false = Keep-Alive with auto-switch on stall
-	Workers        int    `json:"workers"`
-	PSK            string `json:"psk"`
-	X25519Pub      string `json:"x25519_pub"`
-	MLKEMPub       string `json:"mlkem_pub"`
+	LocalProxy     string   `json:"local_proxy"`            // e.g. "127.0.0.1:1080"
+	CarrierMode    string   `json:"carrier_mode"`           // tls-mimic | h2 | multipath | sub16k-http | udp-cps | split-asym
+	ServerAddr     string   `json:"server_addr"`            // primary endpoint
+	Relays         []string `json:"relays,omitempty"`       // multi-ASN blind relay pool for multipath mode
+	DownlinkAddr   string   `json:"downlink_addr"`          // separate downlink endpoint for split-asym
+	FallbackTCP    string   `json:"fallback_tcp"`           // TCP fallback when udp-cps is blocked
+	DecoyHost      string   `json:"decoy_host"`             // primary SNI / Host
+	DecoyHosts     []string `json:"decoy_hosts,omitempty"`  // domain sharding pool (api., cdn., static.)
+	TLSFingerprint string   `json:"tls_fingerprint"`        // chrome | firefox | ios | safari | randomized
+	TLSInsecure    bool     `json:"tls_insecure"`
+	UseZapret2     bool     `json:"use_zapret2"`            // disables Go-side TCP split so nfqws2/winws2 sees full ClientHello (>=6B)
+	Evade16KB      *bool    `json:"evade_16kb"`             // nil/true = strict <16KB; false = Keep-Alive with auto-switch
+	Workers        int      `json:"workers"`
+	PSK            string   `json:"psk"`
+	X25519Pub      string   `json:"x25519_pub"`
+	MLKEMPub       string   `json:"mlkem_pub"`
 }
 
 // Client manages the MIRAGE PQ session, AutoCircular adaptive strategy, and local SOCKS5/HTTP proxy.
@@ -75,6 +78,42 @@ func (c *Client) evade16KBSetting() bool {
 // Connect establishes the Post-Quantum session using the configured carrier (with automatic UDP->TCP evacuation!).
 func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 	switch c.Config.CarrierMode {
+	case "h2", "h2-utls":
+		hosts := c.Config.DecoyHosts
+		if len(hosts) == 0 && c.Config.DecoyHost != "" {
+			hosts = []string{c.Config.DecoyHost}
+		}
+		h2Cli := carrier.NewH2Client(c.Config.ServerAddr, hosts, c.Config.TLSFingerprint, c.Config.TLSInsecure, c.Pub)
+		sess, proto, err := h2Cli.Handshake(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.Logger.Printf("[mirage-client] negotiated %s over uTLS(%s)", proto, c.Config.TLSFingerprint)
+		c.Session = sess
+		go h2Cli.Run(ctx, sess, c.Config.Workers)
+		return sess, nil
+
+	case "multipath":
+		var eps []carrier.RelayEndpoint
+		for i, addr := range c.Config.Relays {
+			host := c.Config.DecoyHost
+			if len(c.Config.DecoyHosts) > 0 {
+				host = c.Config.DecoyHosts[i%len(c.Config.DecoyHosts)]
+			}
+			eps = append(eps, carrier.RelayEndpoint{Addr: addr, DecoyHost: host})
+		}
+		if len(eps) == 0 {
+			eps = []carrier.RelayEndpoint{{Addr: c.Config.ServerAddr, DecoyHost: c.Config.DecoyHost}}
+		}
+		mp := carrier.NewMultiPathClient(eps, c.Pub, 12800, c.Circular)
+		sess, err := mp.Handshake(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.Session = sess
+		go mp.Run(ctx, sess, c.Config.Workers)
+		return sess, nil
+
 	case "tls-mimic":
 		cli := carrier.NewTLSMimicClient(
 			c.Config.ServerAddr,
@@ -84,6 +123,9 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			c.Pub,
 			c.Circular,
 		)
+		if c.Config.UseZapret2 {
+			cli.SplitPoints = nil
+		}
 		cli.SetEvade16KB(c.evade16KBSetting())
 		sess, err := cli.Handshake(ctx)
 		if err != nil {

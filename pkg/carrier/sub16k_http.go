@@ -21,6 +21,7 @@ import (
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
 	"github.com/mirage-vpn/mirage/pkg/desync"
 	"github.com/mirage-vpn/mirage/pkg/entropy"
+	"github.com/mirage-vpn/mirage/pkg/sentinel"
 	"github.com/mirage-vpn/mirage/pkg/session"
 	"github.com/mirage-vpn/mirage/pkg/shaper"
 )
@@ -98,6 +99,7 @@ func decodeGID(val string) (maskedSID [mcrypto.SessionIDSize]byte, reqType byte,
 // HTTP/1.1 Keep-Alive carriers, redirecting all unauthorized probes through RFC-accurate SilentMirror.
 type Sub16KHTTPServer struct {
 	Store               *SessionStore
+	Sentinel            *sentinel.ProbeSentinel
 	DecoyAddr           string
 	CarrierTag          string
 	TLSConfig           *tls.Config
@@ -158,6 +160,9 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 			if !authedConn {
 				// First request was malformed / raw binary garbage -> genuine nginx 400 Bad Request (or DecoyAddr)!
 				s.ActiveProbesBlocked.Add(1)
+				if s.Sentinel != nil {
+					s.Sentinel.RecordProbe(conn.RemoteAddr().String(), sentinel.ProbeGarbage, time.Now())
+				}
 				SilentMirror(conn, captured.Bytes(), nil, s.DecoyAddr)
 				return
 			}
@@ -174,8 +179,11 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		token, err := base64.RawURLEncoding.DecodeString(gaCookie.Value)
-		if err != nil || !mcrypto.VerifyStealthToken(s.Store.Identity.PSK, s.CarrierTag, token, time.Now(), s.Store.ReplayCache) {
+		if err != nil || !s.Store.VerifyStealthAccess(s.CarrierTag, token, time.Now()) {
 			s.ActiveProbesBlocked.Add(1)
+			if s.Sentinel != nil {
+				s.Sentinel.RecordProbe(conn.RemoteAddr().String(), sentinel.ProbeForgedCookie, time.Now())
+			}
 			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 			return
 		}

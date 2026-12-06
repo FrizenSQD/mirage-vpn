@@ -184,7 +184,7 @@ func TestSilentMirrorStrictNginxParityAndZeroIdleSpam(t *testing.T) {
 
 func TestSessionStoreTTLAndLRUEviction(t *testing.T) {
 	id, _ := mcrypto.GenerateServerIdentity()
-	store := NewSessionStoreWithLimits(id, shaper.DefaultAntiTSPU(), 150*time.Millisecond, 2, nil)
+	store := NewSessionStoreWithLimits(id, shaper.DefaultAntiTSPU(), 500*time.Millisecond, 2, nil)
 	defer store.CloseAll()
 
 	makeSess := func() *session.Session {
@@ -200,17 +200,17 @@ func TestSessionStoreTTLAndLRUEviction(t *testing.T) {
 	s2 := makeSess()
 	s3 := makeSess()
 	store.Put(s1)
-	time.Sleep(15 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
 	store.Put(s2)
-	time.Sleep(15 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
 	// Exceeding MaxSessions=2 MUST evict oldest session (s1)!
 	store.Put(s3)
 	if store.Count() != 2 || store.Get(s1.ID) != nil {
 		t.Fatalf("expected LRU eviction of s1 (MaxSessions=2), count=%d s1Exists=%v", store.Count(), store.Get(s1.ID) != nil)
 	}
 
-	// Wait past IdleTimeout=150ms -> remaining sessions MUST be garbage-collected automatically!
-	time.Sleep(350 * time.Millisecond)
+	// Wait past IdleTimeout=500ms -> remaining sessions MUST be garbage-collected automatically!
+	time.Sleep(750 * time.Millisecond)
 	if store.Count() != 0 {
 		t.Fatalf("expected all idle sessions evicted after TTL, remaining=%d", store.Count())
 	}

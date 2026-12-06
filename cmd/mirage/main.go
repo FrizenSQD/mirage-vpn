@@ -15,7 +15,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirage-vpn/mirage/pkg/carrier"
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
+	"github.com/mirage-vpn/mirage/pkg/desync"
 	"github.com/mirage-vpn/mirage/pkg/entropy"
 	"github.com/mirage-vpn/mirage/pkg/proxy"
 	"github.com/mirage-vpn/mirage/pkg/simulator"
@@ -23,8 +25,8 @@ import (
 
 const banner = `
 ╔══════════════════════════════════════════════════════════════════════════╗
-║   MIRAGE v2 — Hardened Post-Quantum Sub-16KB Anti-TSPU VPN Engine        ║
-║   X25519+ML-KEM-768 | HeaderProtect | uTLS | IV-Entropy | Zapret2 Co-op  ║
+║   MIRAGE v3 — PQ Anti-TSPU VPN: Tagged Desync, MultiPath & H2/uTLS      ║
+║   X25519+ML-KEM-768 | HeaderProtect | ProbeSentinel | Binary Threshold   ║
 ╚══════════════════════════════════════════════════════════════════════════╝`
 
 func main() {
@@ -46,6 +48,8 @@ func main() {
 		cmdAnalyze(os.Args[2:])
 	case "zapret2-gen":
 		cmdZapret2Gen(os.Args[2:])
+	case "relay":
+		cmdRelay(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -72,8 +76,12 @@ func printUsage() {
   mirage analyze [-size 4096]
       Полнопоточный и скользяще-оконный (256 Б) анализ энтропии для всех режимов IV-рандомизированного кодека.
 
-  mirage zapret2-gen [-port 443] [-sni cdn.edge-metrics.net]
-      Генерация кооперативных команд запуска для bol-van/zapret2 (nfqws2 / winws2).`)
+  mirage zapret2-gen [-port 443] [-psk-b64 <psk>]
+      Генерация КОРРЕКТНЫХ конфигов Zapret 2.0: клиент (NFQWS2_OPT / winws2 --wf-tcp-out, circular)
+      и сервер (nfqws2 --server с секретной крипто-меткой без подбора autottl).
+
+  mirage relay -listen 0.0.0.0:443 -exit EXIT_VPS:443
+      Запуск одноразового «слепого» релея (zero-knowledge entry node для multipath-режима).`)
 }
 
 func cmdKeygen(args []string) {
@@ -370,20 +378,62 @@ func cmdTSPUTest(args []string) {
 func cmdZapret2Gen(args []string) {
 	fs := flag.NewFlagSet("zapret2-gen", flag.ExitOnError)
 	port := fs.Int("port", 443, "порт сервера MIRAGE")
-	sni := fs.String("sni", "your-real-domain.example", "используемый SNI с валидным сертификатом")
+	pskStr := fs.String("psk", "", "PSK из конфига сервера (или случайный, если не указан)")
 	_ = fs.Parse(args)
 
+	pskBytes := []byte(*pskStr)
+	if len(pskBytes) == 0 {
+		pskBytes = make([]byte, 32)
+		_, _ = rand.Read(pskBytes)
+	}
+	desyncKeyHex := desync.FormatDesyncKeyHex(desync.DeriveDesyncKey(pskBytes))
+
 	fmt.Println(banner)
-	fmt.Printf("\nКооперативный запуск Zapret 2.0 (bol-van/zapret2) + MIRAGE v2 (порт %d, SNI %s):\n\n", *port, *sni)
-	fmt.Printf("--- Linux (nfqws2) ---\n")
-	fmt.Printf("nfqws2 --qnum=200 \\\n")
+	fmt.Printf("\nДвусторонний криптографический Zapret 2.0 (без autottl / без wssize / штатный circular):\n")
+	fmt.Printf("Общий DESYNC_KEY (32 hex): %s\n\n", desyncKeyHex)
+
+	fmt.Printf("--- 1. VPS Сервер (nfqws2 --server, тихо дропает помеченные фейки до ядра) ---\n")
+	fmt.Printf("nfqws2 --server --qnum=201 \\\n")
 	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-lib.lua \\\n")
+	fmt.Printf("  --lua-init=@./zapret2/mirage-tagged-desync.lua \\\n")
+	fmt.Printf("  --filter-tcp=%d --in-range=-d2 \\\n", *port)
+	fmt.Printf("  --lua-desync=mirage_server_drop_tagged:key=%s\n\n", desyncKeyHex)
+
+	fmt.Printf("--- 2. Linux Клиент (переменная NFQWS2_OPT, штатный circular + --in-range=-n4) ---\n")
+	fmt.Printf("NFQWS2_OPT=\"--lua-init=@/opt/zapret2/lua/zapret-lib.lua \\\n")
 	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-antidpi.lua \\\n")
-	fmt.Printf("  --lua-init=@./zapret2/mirage-desync.lua \\\n")
+	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-auto.lua \\\n")
+	fmt.Printf("  --lua-init=@./zapret2/mirage-tagged-desync.lua \\\n")
 	fmt.Printf("  --blob=fake_tls:@/opt/zapret2/files/fake/tls_clienthello_www_google_com.bin \\\n")
-	fmt.Printf("  --filter-tcp=%d --filter-l7=tls,http \\\n", *port)
-	fmt.Printf("  --lua-desync=wssize:wsize=1:scale=6 \\\n")
-	fmt.Printf("  --lua-desync=mirage_tcp_coop:blob=fake_tls:ip_autottl=-1,3-20:split_pos=1,midsld\n\n")
-	fmt.Printf("--- Windows (winws2) ---\n")
-	fmt.Printf("См. готовый скрипт: zapret2/winws2-mirage.bat (использует WinDivert + mirage-desync.lua)\n")
+	fmt.Printf("  --filter-tcp=%d --payload=tls_client_hello --in-range=-n4 \\\n", *port)
+	fmt.Printf("  --lua-desync=circular:fails=2:time=300:retrans=2 \\\n")
+	fmt.Printf("  --lua-desync=mirage_tagged_fake:strategy=1:blob=fake_tls:key=%s:repeats=1 \\\n", desyncKeyHex)
+	fmt.Printf("  --lua-desync=multisplit:strategy=1:pos=1,midsld \\\n")
+	fmt.Printf("  --lua-desync=hostfakesplit:strategy=2:midhost=host-2:tcp_ts_up:ip_autottl=-1,3-20 \\\n")
+	fmt.Printf("  --lua-desync=multidisorder:strategy=3:pos=1,midsld\"\n\n")
+
+	fmt.Printf("--- 3. Windows Клиент (winws2 --wf-tcp-out / --wf-tcp-in) ---\n")
+	fmt.Printf("См. zapret2/winws2-client.bat (установите DESYNC_KEY=%s и use_zapret2=true в client.json)\n", desyncKeyHex)
+}
+
+func cmdRelay(args []string) {
+	fs := flag.NewFlagSet("relay", flag.ExitOnError)
+	listenAddr := fs.String("listen", "0.0.0.0:443", "адрес прослушивания слепого релея")
+	exitAddr := fs.String("exit", "", "адрес выходного сервера MIRAGE (host:port)")
+	_ = fs.Parse(args)
+	if *exitAddr == "" {
+		log.Fatal("mirage relay: укажите -exit EXIT_VPS:443")
+	}
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("listen relay %s: %v", *listenAddr, err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Println(banner)
+	log.Printf("[mirage-relay] zero-knowledge BlindRelay listening on %s -> forwarding raw TCP to %s", ln.Addr(), *exitAddr)
+	br := carrier.NewBlindRelay(*exitAddr)
+	if err := br.Serve(ctx, ln); err != nil {
+		log.Fatalf("relay error: %v", err)
+	}
 }

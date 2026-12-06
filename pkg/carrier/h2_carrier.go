@@ -1,0 +1,400 @@
+package carrier
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
+
+	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
+	"github.com/mirage-vpn/mirage/pkg/entropy"
+	"github.com/mirage-vpn/mirage/pkg/sentinel"
+	"github.com/mirage-vpn/mirage/pkg/session"
+	"github.com/mirage-vpn/mirage/pkg/shaper"
+)
+
+const carrierTagH2 = "h2-utls"
+
+// H2Server provides an HTTP/2 (h2) CDN-compatible server carrier (XHTTP + XMUX spirit).
+// Compatible with standard HTTP/2 reverse proxies (Nginx/Caddy/Cloudflare) while serving
+// authentic nginx-like responses (200/404/405) to unauthorized probes and notifying ProbeSentinel.
+type H2Server struct {
+	Store    *SessionStore
+	Sentinel *sentinel.ProbeSentinel
+	TLSConfig *tls.Config
+
+	RequestsHandled atomic.Uint64
+	ProbesBlocked   atomic.Uint64
+}
+
+func NewH2Server(store *SessionStore, cert tls.Certificate, ps *sentinel.ProbeSentinel) *H2Server {
+	return &H2Server{
+		Store:    store,
+		Sentinel: ps,
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		},
+	}
+}
+
+func (s *H2Server) Serve(ctx context.Context, rawLn net.Listener) error {
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(true)
+
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(s.handleHTTP),
+		TLSConfig:         s.TLSConfig,
+		Protocols:         &protos,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	tlsLn := tls.NewListener(rawLn, s.TLSConfig)
+	err := srv.Serve(tlsLn)
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
+}
+
+func (s *H2Server) serveDecoyHTTP(w http.ResponseWriter, r *http.Request, probeKind sentinel.ProbeKind) {
+	s.ProbesBlocked.Add(1)
+	if s.Sentinel != nil && probeKind != "" {
+		s.Sentinel.RecordProbe(r.RemoteAddr, probeKind, time.Now())
+	}
+	w.Header().Set("Server", "nginx/1.26.2")
+	w.Header().Set("Content-Type", "text/html")
+	switch {
+	case r.Method != http.MethodGet && r.Method != http.MethodHead:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = w.Write([]byte("<html><head><title>405 Not Allowed</title></head><body><center><h1>405 Not Allowed</h1></center><hr><center>nginx/1.26.2</center></body></html>"))
+	case r.URL.Path == "/" || r.URL.Path == "/index.html":
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!DOCTYPE html><html><head><title>Welcome to nginx!</title></head><body><h1>Welcome to nginx!</h1></body></html>"))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.26.2</center></body></html>"))
+	}
+}
+
+func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	gaCookie, err1 := r.Cookie("_ga")
+	gidCookie, err2 := r.Cookie("_gid")
+	if err1 != nil || err2 != nil {
+		s.serveDecoyHTTP(w, r, "")
+		return
+	}
+	token, err := base64.RawURLEncoding.DecodeString(gaCookie.Value)
+	if err != nil || !s.Store.VerifyStealthAccess(carrierTagH2, token, time.Now()) {
+		s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+		return
+	}
+	maskedSID, reqType, entMode, maxDownWire, err := decodeGID(gidCookie.Value)
+	if err != nil {
+		s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 131072))
+	_ = r.Body.Close()
+	if err != nil {
+		return
+	}
+	s.RequestsHandled.Add(1)
+
+	w.Header().Set("Server", "nginx/1.26.2")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	switch reqType {
+	case 'h':
+		hsCodec := entropy.NewCodec(s.Store.Identity.PSK)
+		initWire, decErr := hsCodec.Decode(entMode, body)
+		if decErr != nil {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+			return
+		}
+		polBytes, _ := s.Store.DefaultPolicy.Marshal()
+		acceptWire, keys, sid, _, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
+		if hsErr != nil {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+			return
+		}
+		sess, sErr := session.NewSession(sid, keys, false, s.Store.DefaultPolicy)
+		if sErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		s.Store.Put(sess)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(hsCodec.Encode(entMode, acceptWire))
+
+	case 'd', 'p':
+		sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
+		sess := s.Store.Get(sid)
+		if sess == nil {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeReplayAttack)
+			return
+		}
+		sess.Touch()
+		if len(body) > 0 {
+			if packed, decErr := sess.Codec().Decode(entMode, body); decErr == nil {
+				if pkts, uErr := UnpackBatch(packed); uErr == nil {
+					for _, pkt := range pkts {
+						_ = sess.IngestWirePacket(pkt)
+					}
+				}
+			}
+		}
+		maxDown := int(maxDownWire)
+		if maxDown < 1024 {
+			maxDown = 16384
+		}
+		waitDur := 25 * time.Millisecond
+		if reqType == 'p' {
+			waitDur = 500 * time.Millisecond
+		}
+		batch, _ := sess.PopOutboundBatch(r.Context(), maxDown, waitDur)
+		var respBody []byte
+		if len(batch) > 0 {
+			respBody = sess.Codec().Encode(entMode, PackBatch(batch))
+		} else {
+			respBody = []byte(`{"status":"idle"}`)
+		}
+		etagPfx := "e"
+		if sess.HasPendingOutbound() {
+			etagPfx = "m"
+		}
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		w.Header().Set("ETag", fmt.Sprintf(`"%s-%x"`, etagPfx, rnd))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(respBody)
+
+	default:
+		s.serveDecoyHTTP(w, r, sentinel.ProbeForgedCookie)
+	}
+}
+
+// H2Client multiplexes MIRAGE SCL exchanges over genuine HTTP/2 (h2) with browser uTLS fingerprints
+// and XMUX-style connection pool rotation (MaxReuseRequests / MaxConnLifetime).
+type H2Client struct {
+	ServerAddr       string
+	Sharder          *shaper.DomainSharder
+	Fingerprint      string
+	InsecureSkip     bool
+	Pub              *mcrypto.PublicBundle
+	MaxReuseRequests uint64 // Rotate underlying H2 TCP/TLS connection every N requests (XMUX-style!)
+
+	mu          sync.Mutex
+	httpClient  *http.Client
+	reqOnPool   uint64
+	PoolRotates atomic.Uint64
+	H2Requests  atomic.Uint64
+}
+
+func NewH2Client(serverAddr string, decoyHosts []string, fingerprint string, insecureSkip bool, pub *mcrypto.PublicBundle) *H2Client {
+	c := &H2Client{
+		ServerAddr:       serverAddr,
+		Sharder:          shaper.NewDomainSharder(decoyHosts, "cdn.edge-metrics.net"),
+		Fingerprint:      fingerprint,
+		InsecureSkip:     insecureSkip,
+		Pub:              pub,
+		MaxReuseRequests: 48, // Realistic browser H2 connection rotation cadence
+	}
+	c.httpClient = c.newHTTP2Client()
+	return c
+}
+
+func (c *H2Client) newHTTP2Client() *http.Client {
+	helloID := ParseUTLSFingerprint(c.Fingerprint)
+	tr := &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 5 * time.Second}
+			raw, err := d.DialContext(ctx, network, c.ServerAddr)
+			if err != nil {
+				return nil, err
+			}
+			sni := c.Sharder.Pick()
+			uConn := utls.UClient(raw, &utls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: c.InsecureSkip,
+			}, helloID)
+			if err := uConn.HandshakeContext(ctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			return uConn, nil
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   8 * time.Second,
+	}
+}
+
+func (c *H2Client) getClient() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reqOnPool++
+	if c.MaxReuseRequests > 0 && c.reqOnPool > c.MaxReuseRequests {
+		if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
+			oldTr.CloseIdleConnections()
+		}
+		c.httpClient = c.newHTTP2Client()
+		c.reqOnPool = 1
+		c.PoolRotates.Add(1)
+	}
+	return c.httpClient
+}
+
+func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.SessionIDSize]byte, entMode entropy.Mode, maxDown uint16, body []byte) ([]byte, bool, string, error) {
+	token, err := mcrypto.GenerateStealthToken(c.Pub.PSK, carrierTagH2, time.Now())
+	if err != nil {
+		return nil, false, "", err
+	}
+	maskedSID := MaskSessionID(c.Pub.PSK, token[:], sid)
+	ga := base64.RawURLEncoding.EncodeToString(token[:])
+	gid := encodeGID(maskedSID, reqType, entMode, maxDown)
+
+	method := http.MethodPost
+	if len(body) == 0 && reqType == 'p' {
+		method = http.MethodGet
+	}
+	var rnd [3]byte
+	_, _ = rand.Read(rnd[:])
+	host := c.Sharder.Pick()
+	urlStr := fmt.Sprintf("https://%s%s?v=4&r=%x", host, randomPick(decoyURIs), rnd)
+
+	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, "", err
+	}
+	req.Host = host
+	req.Header.Set("User-Agent", randomPick(decoyUserAgents))
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Cookie", fmt.Sprintf("_ga=%s; _gid=%s", ga, gid))
+
+	resp, err := c.getClient().Do(req)
+	if err != nil {
+		return nil, false, "", err
+	}
+	defer resp.Body.Close()
+	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 131072))
+	if err != nil {
+		return nil, false, resp.Proto, err
+	}
+	c.H2Requests.Add(1)
+	hasMore := strings.HasPrefix(resp.Header.Get("ETag"), `"m-`)
+	return rBody, hasMore, resp.Proto, nil
+}
+
+func (c *H2Client) Handshake(ctx context.Context) (*session.Session, string, error) {
+	var sid [mcrypto.SessionIDSize]byte
+	_, _ = rand.Read(sid[:])
+	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v3-h2"))
+	if err != nil {
+		return nil, "", err
+	}
+	hsCodec := entropy.NewCodec(c.Pub.PSK)
+	respBody, _, proto, err := c.doH2Request(ctx, 'h', sid, entropy.ModeBalanced, 8192, hsCodec.Encode(entropy.ModeBalanced, initWire))
+	if err != nil {
+		return nil, proto, err
+	}
+	acceptWire, err := hsCodec.Decode(entropy.ModeBalanced, respBody)
+	if err != nil {
+		return nil, proto, err
+	}
+	keys, serverMeta, err := mcrypto.ClientFinishHandshake(cState, acceptWire)
+	if err != nil {
+		return nil, proto, err
+	}
+	pol, pErr := shaper.UnmarshalPolicy(serverMeta)
+	if pErr != nil {
+		pol = shaper.HighThroughputTLS()
+	}
+	sess, err := session.NewSession(sid, keys, true, pol)
+	return sess, proto, err
+}
+
+func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency int) {
+	if concurrency <= 0 {
+		concurrency = 4
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			moreHint := false
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-sess.Closed():
+					return
+				default:
+				}
+				if !sess.HasActiveStreams() && !sess.HasPendingOutbound() && !moreHint {
+					if !sess.WaitActivity(ctx, 30*time.Second) {
+						continue
+					}
+				}
+				batch, err := sess.PopOutboundBatch(ctx, 16384, 15*time.Millisecond)
+				if err != nil {
+					return
+				}
+				if len(batch) == 0 && id > 0 && !moreHint {
+					continue
+				}
+				if len(batch) == 0 && !sess.HasActiveStreams() {
+					continue
+				}
+				reqType := byte('d')
+				var reqBody []byte
+				if len(batch) > 0 {
+					reqBody = sess.Codec().Encode(entropy.ModeRaw, PackBatch(batch))
+				} else {
+					reqType = 'p'
+				}
+				respBody, hasMore, _, rErr := c.doH2Request(ctx, reqType, sess.ID, entropy.ModeRaw, 24000, reqBody)
+				if rErr != nil {
+					moreHint = false
+					time.Sleep(40 * time.Millisecond)
+					continue
+				}
+				moreHint = hasMore
+				if len(respBody) > 0 && !bytes.HasPrefix(respBody, []byte(`{"status":`)) {
+					if packed, decErr := sess.Codec().Decode(entropy.ModeRaw, respBody); decErr == nil {
+						if pkts, uErr := UnpackBatch(packed); uErr == nil {
+							for _, pkt := range pkts {
+								_ = sess.IngestWirePacket(pkt)
+							}
+						}
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

@@ -22,6 +22,8 @@ const (
 	FramePing          FrameType = 0x0B
 	FramePong          FrameType = 0x0C
 	FrameSessionClose  FrameType = 0x0D
+	FrameASNReport     FrameType = 0x0E // Anonymous client -> server ASN strategy telemetry (no IP/UserID!)
+	FrameMigrateHint   FrameType = 0x0F // Proactive ProbeSentinel early-warning endpoint migration hint!
 )
 
 const frameHeaderSize = 1 + 4 + 8 + 2 // Type(1) + StreamID(4) + SeqOrOffset(8) + Len(2) = 15B

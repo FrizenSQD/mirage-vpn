@@ -79,13 +79,17 @@ type Session struct {
 	inflight  map[uint64]*inFlightPacket // msgID -> inFlightPacket
 	seqToMsg  map[uint64]uint64          // wireSeq -> msgID
 
-	// Optional callbacks.
+	// Optional callbacks (protected by cbMu for race-free registration from OnNewSession).
+	cbMu           sync.RWMutex
 	OnDatagram     func(target string, payload []byte)
 	OnPolicyUpdate func(p shaper.MorphPolicy)
+	OnASNReport    func(raw []byte)
+	OnMigrateHint  func(raw []byte)
 	OnSessionClose func()
 
-	lastActivity  atomic.Int64 // UnixNano for server-side TTL garbage collection
-	packetCounter atomic.Int64
+	lastActivity   atomic.Int64 // UnixNano for server-side TTL garbage collection
+	udpActiveUntil atomic.Int64 // Keeps carrier awake briefly (~2s) after sending a UDP datagram to fetch its reply
+	packetCounter  atomic.Int64
 	packetsSent   atomic.Uint64
 	packetsRecv   atomic.Uint64
 	bytesSent     atomic.Uint64
@@ -126,6 +130,31 @@ func NewSession(id [mcrypto.SessionIDSize]byte, keys *mcrypto.SessionKeys, isCli
 	return s, nil
 }
 
+// SetCallbacks atomically configures session event handlers (race-free under -race).
+func (s *Session) SetOnDatagram(fn func(target string, payload []byte)) {
+	s.cbMu.Lock()
+	s.OnDatagram = fn
+	s.cbMu.Unlock()
+}
+
+func (s *Session) SetOnASNReport(fn func(raw []byte)) {
+	s.cbMu.Lock()
+	s.OnASNReport = fn
+	s.cbMu.Unlock()
+}
+
+func (s *Session) SetOnMigrateHint(fn func(raw []byte)) {
+	s.cbMu.Lock()
+	s.OnMigrateHint = fn
+	s.cbMu.Unlock()
+}
+
+func (s *Session) SetOnSessionClose(fn func()) {
+	s.cbMu.Lock()
+	s.OnSessionClose = fn
+	s.cbMu.Unlock()
+}
+
 // Touch updates the session's last activity timestamp for server-side idle eviction.
 func (s *Session) Touch() {
 	s.lastActivity.Store(time.Now().UnixNano())
@@ -136,12 +165,15 @@ func (s *Session) LastActivity() time.Time {
 	return time.Unix(0, s.lastActivity.Load())
 }
 
-// HasActiveStreams reports whether any multiplexed stream is currently open.
+// HasActiveStreams reports whether any multiplexed TCP stream is open OR a recent UDP datagram awaits a reply.
 func (s *Session) HasActiveStreams() bool {
 	s.streamMu.Lock()
 	n := len(s.streams)
 	s.streamMu.Unlock()
-	return n > 0
+	if n > 0 {
+		return true
+	}
+	return time.Now().UnixNano() < s.udpActiveUntil.Load()
 }
 
 func (s *Session) notifyActivity() {
@@ -174,6 +206,22 @@ func (s *Session) WaitActivity(ctx context.Context, maxWait time.Duration) bool 
 // SendSessionClose notifies the peer that this session is terminating so server memory is freed immediately.
 func (s *Session) SendSessionClose() error {
 	return s.enqueueFrames(false, Frame{Type: FrameSessionClose})
+}
+
+// SendASNReport transmits an anonymous per-ASN strategy report to the server (Collective blockcheck2).
+func (s *Session) SendASNReport(reportJSON []byte) error {
+	return s.enqueueFrames(true, Frame{
+		Type:    FrameASNReport,
+		Payload: reportJSON,
+	})
+}
+
+// PushMigrateHint (server -> client) delivers a ProbeSentinel early-warning migration hint before IP blocking.
+func (s *Session) PushMigrateHint(hintJSON []byte) error {
+	return s.enqueueFrames(true, Frame{
+		Type:    FrameMigrateHint,
+		Payload: hintJSON,
+	})
 }
 
 func (s *Session) Policy() shaper.MorphPolicy {
@@ -256,12 +304,13 @@ func (s *Session) TriggerRekey() (uint16, error) {
 	return ep, err
 }
 
-// SendDatagram encapsulates a UDP datagram directly inside SCL.
+// SendDatagram encapsulates a UDP datagram directly inside SCL and opens a short reply window.
 func (s *Session) SendDatagram(target string, payload []byte) error {
 	raw, err := EncodeDatagramPayload(target, payload)
 	if err != nil {
 		return err
 	}
+	s.udpActiveUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
 	return s.enqueueFrames(false, Frame{
 		Type:    FrameDatagram,
 		Payload: raw,
@@ -481,26 +530,30 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 			if pErr == nil {
 				s.UpdatePolicy(pol)
 				s.policyUpdates.Add(1)
-				if s.OnPolicyUpdate != nil {
-					s.OnPolicyUpdate(pol)
+				s.cbMu.RLock()
+				cb := s.OnPolicyUpdate
+				s.cbMu.RUnlock()
+				if cb != nil {
+					cb(pol)
 				}
 			}
 
 		case FrameRekey:
-			// CipherState already ratcheted seamlessly upon opening Epoch+1 packets; refresh codec key.
 			s.refreshCodec()
 
 		case FramePing:
 			_ = s.enqueueFrames(false, Frame{Type: FramePong, SeqOrOffset: f.SeqOrOffset})
 
 		case FramePong:
-			// RTT telemetry hook.
 
 		case FrameDatagram:
-			if s.OnDatagram != nil {
+			s.cbMu.RLock()
+			cb := s.OnDatagram
+			s.cbMu.RUnlock()
+			if cb != nil {
 				target, data, dErr := DecodeDatagramPayload(f.Payload)
 				if dErr == nil {
-					s.OnDatagram(target, data)
+					cb(target, data)
 				}
 			}
 
@@ -550,10 +603,29 @@ func (s *Session) IngestWirePacket(wire []byte) error {
 			}
 
 		case FrameSessionClose:
-			if s.OnSessionClose != nil {
-				go s.OnSessionClose()
+			s.cbMu.RLock()
+			cb := s.OnSessionClose
+			s.cbMu.RUnlock()
+			if cb != nil {
+				go cb()
 			}
 			_ = s.Close()
+
+		case FrameASNReport:
+			s.cbMu.RLock()
+			cb := s.OnASNReport
+			s.cbMu.RUnlock()
+			if cb != nil {
+				go cb(f.Payload)
+			}
+
+		case FrameMigrateHint:
+			s.cbMu.RLock()
+			cb := s.OnMigrateHint
+			s.cbMu.RUnlock()
+			if cb != nil {
+				go cb(f.Payload)
+			}
 		}
 	}
 	return nil

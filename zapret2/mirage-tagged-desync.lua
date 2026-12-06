@@ -1,70 +1,54 @@
--- mirage-tagged-desync.lua
+-- mirage-tagged-desync.lua (v3.1)
 -- Двусторонний криптографический десинк для bol-van/zapret2 (клиент nfqws2/winws2 + сервер nfqws2 --server).
 --
--- Главная идея (решает проблему подбора autottl / badsum / md5sig):
---   1. Клиент (mirage_tagged_fake) отправляет фейковый пакет с НОРМАЛЬНЫМ TTL и ВАЛИДНОЙ контрольной суммой
---      (для DPI пакет неотличим от настоящего), но записывает NAT-инвариантную криптографическую метку
---      в IPv4 ip_id (16 бит) и, если присутствует опция TCP Timestamp (kind=8), в TSval (32 бита).
---      Хэшируются только NAT/CGNAT-инвариантные поля: (key, th_dport, th_seq, th_ack, time_bucket_60s).
---   2. Сервер MIRAGE на VPS запускает `nfqws2 --server` с функцией `mirage_server_drop_tagged`, которая
---      проверяет метку на первых пакетах потока (--in-range=-d2) ДО попадания в TCP-стек ядра Linux
---      и тихо отбрасывает фейк (VERDICT_DROP).
---   3. Ротация стратегий на клиенте выполняется ШТАТНЫМ оркестратором `circular` из `zapret-auto.lua`
---      (с раздельным состоянием по хостам и детектором standard_failure_detector), а НЕ самописным счетчиком!
---   4. `wssize` намеренно НЕ используется (MIRAGE работает на TLS 1.3; wssize только режет скорость).
+-- Криптография:
+--   Использует ТОЛЬКО стандартный встроенный C-примитив zapret2 `hkdf("sha256", salt, key, info, 6)`
+--   (RFC 5869 HKDF-SHA256, побитово идентично Go `pkg/desync.ComputeTaggedFakeMarks`).
+--   Временное окно убрано: (th_seq, th_ack) уникальны для каждого TCP-соединения, поэтому рассинхронизация
+--   часов между клиентом и сервером никогда не сломает проверку!
 --
--- Совместимость: Lua 5.3 / 5.4 (нативные 32-битные операции) и LuaJIT (модуль `bit`).
+-- ЧЕСТНЫЕ ОГРАНИЧЕНИЯ (прочитайте перед использованием):
+--   1. Работает только на IPv4 (в IPv6 нет поля ip_id; на IPv6 функция пропустит пакет, и сработает multisplit).
+--   2. В Windows TCP Timestamps выключены по умолчанию -> метка сокращается до 16 бит ip_id (~1 ложный дроп
+--      на 65 536 первых пакетов при --in-range=-d1). Для полной 48-битной метки (шанс коллизии 1 / 2^48)
+--      включите TCP Timestamps: `netsh int tcp set global timestamps=enabled`.
+--   3. Если NAT или промежуточный middlebox переписывает IP ID или TCP seq, фейк дойдет до TCP-стека сервера.
+--   4. Скачок ip_id/TSval относительно последовательности обычных пакетов теоретически заметен для
+--      глубокого эвристического анализа — это компромисс вместо еще более хрупкого подбора `autottl`.
 
-local band, bxor, lshift, rshift
-if bit then
-	band, bxor, lshift, rshift = bit.band, bit.bxor, bit.lshift, bit.rshift
-else
-	band = function(a, b) return a & b end
-	bxor = function(a, b) return a ~ b end
-	lshift = function(a, n) return (a << n) & 0xFFFFFFFF end
-	rshift = function(a, n) return (a & 0xFFFFFFFF) >> n end
-end
+local TAGGED_FAKE_SALT = "mirage-v3-tagged-fake"
 
-local function u32(x)
-	return band(x, 0xFFFFFFFF)
-end
-
-local function rotl32(v, n)
-	v = u32(v)
-	return u32(lshift(v, n) + rshift(v, 32 - n))
-end
-
-local function parse_hex_key(hexstr)
+local function hex_to_bytes(hexstr)
 	if not hexstr or #hexstr < 32 then
-		return { 0x6d697261, 0x67657633, 0x74616767, 0x65646473 }
+		return nil
 	end
-	return {
-		tonumber(hexstr:sub(1, 8), 16) or 0,
-		tonumber(hexstr:sub(9, 16), 16) or 0,
-		tonumber(hexstr:sub(17, 24), 16) or 0,
-		tonumber(hexstr:sub(25, 32), 16) or 0
-	}
+	local out = {}
+	for i = 1, 31, 2 do
+		local b = tonumber(hexstr:sub(i, i + 1), 16)
+		if not b then return nil end
+		out[#out + 1] = string.char(b)
+	end
+	return table.concat(out)
 end
 
--- Побитово идентично Go-функции pkg/desync.ComputeTaggedFakeMarks!
-local function compute_tagged_marks(key, dport, seq, ack, bucket)
-	local s0 = bxor(key[1], u32(dport * 0x9e3779b1))
-	local s1 = bxor(key[2], u32(seq))
-	local s2 = bxor(key[3], u32(ack))
-	local s3 = bxor(key[4], u32(bucket))
+local function write_be16(v)
+	v = v % 65536
+	return string.char(math.floor(v / 256), v % 256)
+end
 
-	for i = 0, 7 do
-		s0 = u32(s0 + s1); s3 = rotl32(bxor(s3, s0), 16)
-		s2 = u32(s2 + s3); s1 = rotl32(bxor(s1, s2), 12)
-		s0 = u32(s0 + s1); s3 = rotl32(bxor(s3, s0), 8)
-		s2 = u32(s2 + s3); s1 = rotl32(bxor(s1, s2), 7)
-		s0 = bxor(s0, key[(i % 4) + 1])
-		s2 = u32(s2 + 0x7f4a7c15)
-	end
+local function write_be32(v)
+	v = v % 4294967296
+	local b1 = math.floor(v / 16777216) % 256
+	local b2 = math.floor(v / 65536) % 256
+	local b3 = math.floor(v / 256) % 256
+	local b4 = v % 256
+	return string.char(b1, b2, b3, b4)
+end
 
-	local ip_id = band(bxor(s0, s1), 0xFFFF)
-	local ts_val = u32(bxor(s2, s3))
-	return ip_id, ts_val
+local function read_be16(s, pos)
+	local b1, b2 = s:byte(pos, pos + 1)
+	if not b2 then return nil end
+	return b1 * 256 + b2
 end
 
 local function read_be32(s, pos)
@@ -73,17 +57,20 @@ local function read_be32(s, pos)
 	return ((b1 * 256 + b2) * 256 + b3) * 256 + b4
 end
 
-local function write_be32(v)
-	v = u32(v)
-	return string.char(
-		band(rshift(v, 24), 0xFF),
-		band(rshift(v, 16), 0xFF),
-		band(rshift(v, 8), 0xFF),
-		band(v, 0xFF)
-	)
+-- Вычисляет 16-битный ip_id и 32-битный ts_val через встроенный в zapret2 RFC 5869 `hkdf("sha256", ...)`.
+-- Привязки к часам нет: (dport, seq, ack) уже уникальны для соединения.
+local function compute_tagged_marks(key_bytes, dport, seq, ack)
+	if not hkdf then
+		return nil, nil
+	end
+	local info = write_be16(dport) .. write_be32(seq) .. write_be32(ack)
+	local okm = hkdf("sha256", TAGGED_FAKE_SALT, key_bytes, info, 6)
+	if not okm or #okm < 6 then
+		return nil, nil
+	end
+	return read_be16(okm, 1), read_be32(okm, 3)
 end
 
--- Находит и опционально патчит TSval в TCP-опции Timestamp (kind=8, data=8 байт: TSval(4B)||TSecr(4B)).
 local function find_or_patch_tcp_ts(tcp_dis, new_tsval)
 	if not tcp_dis or not tcp_dis.options then
 		return false, 0
@@ -100,11 +87,7 @@ local function find_or_patch_tcp_ts(tcp_dis, new_tsval)
 	return false, 0
 end
 
--- КЛИЕНТСКАЯ ФУНКЦИЯ (используется внутри стратегии `circular` в nfqws2 / winws2):
--- Отправляет фейковый пакет с НОРМАЛЬНЫМ TTL и валидной контрольной суммой, помеченный секретным тегом!
--- Важно: клиентский MIRAGE в режиме `use_zapret2=true` НЕ режет ClientHello сам, отдавая его полностью в nfqws2.
--- Пример:
---   --lua-desync=mirage_tagged_fake:blob=fake_tls:key=<32-hex>:repeats=1
+-- КЛИЕНТСКАЯ ФУНКЦИЯ (используется ПОСЛЕ `--payload=tls_client_hello`, тогда как `circular` стоит ДО `--payload`!):
 function mirage_tagged_fake(ctx, desync)
 	if not desync.dis.tcp or not desync.dis.ip then
 		return VERDICT_PASS
@@ -122,23 +105,28 @@ function mirage_tagged_fake(ctx, desync)
 		return VERDICT_PASS
 	end
 
-	local key = parse_hex_key(desync.arg.key)
+	local key_bytes = hex_to_bytes(desync.arg.key)
+	if not key_bytes then
+		return VERDICT_PASS
+	end
 	local blob = blob_or_def and blob_or_def(desync, desync.arg.blob, "fake_default_tls") or nil
 	if not blob or #blob == 0 then
 		return VERDICT_PASS
 	end
 
-	local bucket = math.floor(os.time() / 60)
 	local dport = desync.dis.tcp.th_dport or 443
 	local seq = desync.dis.tcp.th_seq or 0
 	local ack = desync.dis.tcp.th_ack or 0
-	local mark_id, mark_ts = compute_tagged_marks(key, dport, seq, ack, bucket)
+	local mark_id, mark_ts = compute_tagged_marks(key_bytes, dport, seq, ack)
+	if not mark_id then
+		return VERDICT_PASS
+	end
 
 	local repeats = tonumber(desync.arg.repeats) or 1
 	for _ = 1, repeats do
 		local dis = deepcopy(desync.dis)
 		dis.payload = blob
-		-- НОРМАЛЬНЫЙ TTL, НОРМАЛЬНАЯ контрольная сумма — только секретная крипто-метка в ip_id и TSval!
+		-- Нормальный TTL и валидная контрольная сумма; метка HKDF-SHA256 в ip_id и TSval.
 		dis.ip.ip_id = mark_id
 		find_or_patch_tcp_ts(dis.tcp, mark_ts)
 		if rawsend_dissect then
@@ -146,22 +134,16 @@ function mirage_tagged_fake(ctx, desync)
 		end
 	end
 
-	-- Пропускаем оригинальный пакет дальше по цепочке (например, в multisplit/hostfakesplit)
 	return VERDICT_PASS
 end
 
--- СЕРВЕРНАЯ ФУНКЦИЯ (запускается на VPS через `nfqws2 --server`):
--- Перехватывает входящие пакеты с данными на начале потока (--in-range=-d2) и тихо выкидывает (VERDICT_DROP)
--- фейки с валидной криптографической меткой до того, как они попадут в TCP-стек ядра Linux.
--- Пример:
---   nfqws2 --server --qnum=201 --filter-tcp=443 --in-range=-d2 \
---     --lua-init=@zapret-lib.lua --lua-init=@mirage-tagged-desync.lua \
---     --lua-desync=mirage_server_drop_tagged:key=<32-hex>
+-- СЕРВЕРНАЯ ФУНКЦИЯ (запускается на VPS через `nfqws2 --server` с `--in-range=-d1`):
+-- Проверяет HKDF-SHA256 метку на первом пакете данных соединения ДО попадания в TCP-стек Linux
+-- и тихо отбрасывает помеченный фейк (VERDICT_DROP).
 function mirage_server_drop_tagged(ctx, desync)
 	if not desync.dis.tcp or not desync.dis.ip then
 		return VERDICT_PASS
 	end
-	-- На сервере (nfqws2 --server) входящие от клиента пакеты имеют desync.outgoing == false
 	if desync.outgoing then
 		return VERDICT_PASS
 	end
@@ -169,21 +151,20 @@ function mirage_server_drop_tagged(ctx, desync)
 		return VERDICT_PASS
 	end
 
-	local key = parse_hex_key(desync.arg.key)
+	local key_bytes = hex_to_bytes(desync.arg.key)
+	if not key_bytes then
+		return VERDICT_PASS
+	end
+
 	local dport = desync.dis.tcp.th_dport or 443
 	local seq = desync.dis.tcp.th_seq or 0
 	local ack = desync.dis.tcp.th_ack or 0
 	local pkt_id = desync.dis.ip.ip_id or -1
 	local has_ts, pkt_ts = find_or_patch_tcp_ts(desync.dis.tcp, nil)
 
-	local base_bucket = math.floor(os.time() / 60)
-	for delta = -1, 1 do
-		local exp_id, exp_ts = compute_tagged_marks(key, dport, seq, ack, base_bucket + delta)
-		if pkt_id == exp_id and (not has_ts or pkt_ts == exp_ts) then
-			-- Точное совпадение секретной метки (вероятность случайного совпадения с TS: 1 / 2^48).
-			-- Тихо удаляем фейк до попадания в TCP-стек ядра Linux!
-			return VERDICT_DROP
-		end
+	local exp_id, exp_ts = compute_tagged_marks(key_bytes, dport, seq, ack)
+	if exp_id and pkt_id == exp_id and (not has_ts or pkt_ts == exp_ts) then
+		return VERDICT_DROP
 	end
 
 	return VERDICT_PASS

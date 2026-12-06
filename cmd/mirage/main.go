@@ -399,14 +399,15 @@ func cmdZapret2Gen(args []string) {
 	fmt.Printf("  --filter-tcp=%d --in-range=-d2 \\\n", *port)
 	fmt.Printf("  --lua-desync=mirage_server_drop_tagged:key=%s\n\n", desyncKeyHex)
 
-	fmt.Printf("--- 2. Linux Клиент (переменная NFQWS2_OPT, штатный circular + --in-range=-n4) ---\n")
+	fmt.Printf("--- 2. Linux Клиент (переменная NFQWS2_OPT, circular СТРОГО ДО --payload + --in-range=-s5556) ---\n")
 	fmt.Printf("NFQWS2_OPT=\"--lua-init=@/opt/zapret2/lua/zapret-lib.lua \\\n")
 	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-antidpi.lua \\\n")
 	fmt.Printf("  --lua-init=@/opt/zapret2/lua/zapret-auto.lua \\\n")
 	fmt.Printf("  --lua-init=@./zapret2/mirage-tagged-desync.lua \\\n")
 	fmt.Printf("  --blob=fake_tls:@/opt/zapret2/files/fake/tls_clienthello_www_google_com.bin \\\n")
-	fmt.Printf("  --filter-tcp=%d --payload=tls_client_hello --in-range=-n4 \\\n", *port)
+	fmt.Printf("  --filter-tcp=%d --in-range=-s5556 \\\n", *port)
 	fmt.Printf("  --lua-desync=circular:fails=2:time=300:retrans=2 \\\n")
+	fmt.Printf("  --payload=tls_client_hello \\\n")
 	fmt.Printf("  --lua-desync=mirage_tagged_fake:strategy=1:blob=fake_tls:key=%s:repeats=1 \\\n", desyncKeyHex)
 	fmt.Printf("  --lua-desync=multisplit:strategy=1:pos=1,midsld \\\n")
 	fmt.Printf("  --lua-desync=hostfakesplit:strategy=2:midhost=host-2:tcp_ts_up:ip_autottl=-1,3-20 \\\n")
@@ -414,6 +415,7 @@ func cmdZapret2Gen(args []string) {
 
 	fmt.Printf("--- 3. Windows Клиент (winws2 --wf-tcp-out / --wf-tcp-in) ---\n")
 	fmt.Printf("См. zapret2/winws2-client.bat (установите DESYNC_KEY=%s и use_zapret2=true в client.json)\n", desyncKeyHex)
+	fmt.Printf("Ограничения: IPv4 only; на Windows включите TCP Timestamps (netsh int tcp set global timestamps=enabled) для 48-битной метки.\n")
 }
 
 func cmdRelay(args []string) {

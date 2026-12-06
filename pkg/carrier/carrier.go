@@ -14,7 +14,9 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
@@ -22,26 +24,105 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/shaper"
 )
 
+const (
+	DefaultSessionIdleTimeout = 5 * time.Minute
+	DefaultMaxSessions        = 4096
+)
+
 // SessionStore is the server-side registry mapping 128-bit SessionIDs to active SCL sessions.
-// Because SCL is completely socket-agnostic, ANY carrier (sub16k-http, tls-mimic, udp-cps, split-asym)
-// can deliver packets into and drain packets out of the same logical session seamlessly.
+// Includes automatic TTL idle eviction and MaxSessions LRU cap to prevent unbounded memory growth.
 type SessionStore struct {
 	mu            sync.RWMutex
 	Identity      *mcrypto.ServerIdentity
 	ReplayCache   *mcrypto.ReplayCache
 	DefaultPolicy shaper.MorphPolicy
+	IdleTimeout   time.Duration
+	MaxSessions   int
 	byID          map[[mcrypto.SessionIDSize]byte]*session.Session
 	OnNewSession  func(s *session.Session)
+
+	evictedCount atomic.Uint64
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 }
 
 func NewSessionStore(id *mcrypto.ServerIdentity, defaultPolicy shaper.MorphPolicy, onNew func(*session.Session)) *SessionStore {
-	return &SessionStore{
+	return NewSessionStoreWithLimits(id, defaultPolicy, DefaultSessionIdleTimeout, DefaultMaxSessions, onNew)
+}
+
+func NewSessionStoreWithLimits(
+	id *mcrypto.ServerIdentity,
+	defaultPolicy shaper.MorphPolicy,
+	idleTimeout time.Duration,
+	maxSessions int,
+	onNew func(*session.Session),
+) *SessionStore {
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultSessionIdleTimeout
+	}
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxSessions
+	}
+	st := &SessionStore{
 		Identity:      id,
 		ReplayCache:   mcrypto.NewReplayCache(),
 		DefaultPolicy: defaultPolicy,
+		IdleTimeout:   idleTimeout,
+		MaxSessions:   maxSessions,
 		byID:          make(map[[mcrypto.SessionIDSize]byte]*session.Session),
 		OnNewSession:  onNew,
+		stopCh:        make(chan struct{}),
 	}
+	go st.reaperLoop()
+	return st
+}
+
+func (st *SessionStore) reaperLoop() {
+	interval := st.IdleTimeout / 4
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-st.stopCh:
+			return
+		case now := <-ticker.C:
+			st.EvictExpired(now)
+		}
+	}
+}
+
+// EvictExpired closes and removes all sessions idle longer than IdleTimeout.
+func (st *SessionStore) EvictExpired(now time.Time) int {
+	var expired []*session.Session
+	st.mu.Lock()
+	for id, s := range st.byID {
+		if now.Sub(s.LastActivity()) > st.IdleTimeout {
+			expired = append(expired, s)
+			delete(st.byID, id)
+		}
+	}
+	st.mu.Unlock()
+	for _, s := range expired {
+		_ = s.Close()
+		st.evictedCount.Add(1)
+	}
+	return len(expired)
+}
+
+func (st *SessionStore) Count() int {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return len(st.byID)
+}
+
+func (st *SessionStore) EvictedTotal() uint64 {
+	return st.evictedCount.Load()
 }
 
 func (st *SessionStore) Get(sid [mcrypto.SessionIDSize]byte) *session.Session {
@@ -51,9 +132,37 @@ func (st *SessionStore) Get(sid [mcrypto.SessionIDSize]byte) *session.Session {
 }
 
 func (st *SessionStore) Put(s *session.Session) {
+	s.OnSessionClose = func() {
+		st.Delete(s.ID)
+	}
+
+	var victim *session.Session
 	st.mu.Lock()
+	if len(st.byID) >= st.MaxSessions {
+		// Evict least-recently-active session to enforce strict memory ceiling.
+		var oldestID [mcrypto.SessionIDSize]byte
+		var oldestTime time.Time
+		first := true
+		for id, cur := range st.byID {
+			la := cur.LastActivity()
+			if first || la.Before(oldestTime) {
+				first = false
+				oldestTime = la
+				oldestID = id
+				victim = cur
+			}
+		}
+		if !first {
+			delete(st.byID, oldestID)
+		}
+	}
 	st.byID[s.ID] = s
 	st.mu.Unlock()
+
+	if victim != nil {
+		_ = victim.Close()
+		st.evictedCount.Add(1)
+	}
 	if st.OnNewSession != nil {
 		go st.OnNewSession(s)
 	}
@@ -61,27 +170,37 @@ func (st *SessionStore) Put(s *session.Session) {
 
 func (st *SessionStore) Delete(sid [mcrypto.SessionIDSize]byte) {
 	st.mu.Lock()
-	if s, ok := st.byID[sid]; ok {
-		_ = s.Close()
+	s, ok := st.byID[sid]
+	if ok {
 		delete(st.byID, sid)
 	}
 	st.mu.Unlock()
+	if ok && s != nil {
+		_ = s.Close()
+	}
 }
 
 func (st *SessionStore) CloseAll() {
+	st.stopOnce.Do(func() {
+		close(st.stopCh)
+	})
 	st.mu.Lock()
+	all := make([]*session.Session, 0, len(st.byID))
 	for id, s := range st.byID {
-		_ = s.Close()
+		all = append(all, s)
 		delete(st.byID, id)
 	}
 	st.mu.Unlock()
+	for _, s := range all {
+		_ = s.Close()
+	}
 }
 
 // MaskSessionID obfuscates SessionID with a one-time mask derived from (PSK || StealthToken),
-// ensuring zero cross-carrier correlation between ephemeral Sub-16KB HTTP requests.
+// ensuring zero cross-carrier correlation in HTTP cookies.
 func MaskSessionID(psk []byte, token []byte, sid [mcrypto.SessionIDSize]byte) [mcrypto.SessionIDSize]byte {
 	h := sha3.New256()
-	h.Write([]byte("mirage-v1-sid-mask|"))
+	h.Write([]byte("mirage-v2-sid-mask|"))
 	h.Write(psk)
 	h.Write(token)
 	mask := h.Sum(nil)
@@ -129,10 +248,15 @@ func UnpackBatch(buf []byte) ([][]byte, error) {
 	return out, nil
 }
 
-// SilentMirror handles unauthorized or active-probing TCP connections transparently:
-// if decoyAddr is configured, it relays the exact raw bytes (including already-read prefix) to the real decoy server;
-// otherwise it serves an authentic nginx-like HTTP 200 HTML response with realistic headers.
-func SilentMirror(clientConn net.Conn, alreadyRead []byte, decoyAddr string) {
+// SilentMirror handles unauthorized or active-probing TCP connections with strict RFC/nginx parity:
+//  1. When decoyAddr is configured (strongly recommended for production), it transparently proxies the
+//     exact raw TCP stream (including already-read bytes) to a real nginx/caddy/upstream server.
+//  2. When decoyAddr is empty (built-in fallback), it strictly emulates real nginx HTTP status codes:
+//     - Malformed HTTP / raw binary garbage -> 400 Bad Request (NEVER 200 OK!)
+//     - GET / or GET /index.html -> 200 OK static HTML
+//     - POST/PUT/DELETE -> 405 Not Allowed (identical whether Cookie is forged or absent -> zero oracle!)
+//     - Any unknown GET/HEAD path -> 404 Not Found
+func SilentMirror(clientConn net.Conn, alreadyRead []byte, parsedReq *http.Request, decoyAddr string) {
 	defer clientConn.Close()
 	if decoyAddr != "" {
 		upstream, err := net.DialTimeout("tcp", decoyAddr, 4*time.Second)
@@ -164,18 +288,38 @@ func SilentMirror(clientConn net.Conn, alreadyRead []byte, decoyAddr string) {
 		}
 	}
 
-	// Built-in authentic decoy web page when no upstream decoy host is specified.
-	body := `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Edge Static CDN</title></head><body><h1>Welcome to Edge Static Portal</h1><p>Service operational.</p></body></html>`
+	// Built-in RFC/nginx-accurate fallback (distinct 400 / 404 / 405 / 200 responses).
+	dateHdr := time.Now().UTC().Format(http.TimeFormat)
+	var statusLine, body string
+	switch {
+	case parsedReq == nil:
+		// Raw garbage / malformed HTTP request -> genuine nginx 400 Bad Request!
+		statusLine = "HTTP/1.1 400 Bad Request"
+		body = "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+	case parsedReq.Method != http.MethodGet && parsedReq.Method != http.MethodHead:
+		// Static nginx rejects POST/PUT/etc. identically regardless of cookies -> eliminates forged-cookie oracle!
+		statusLine = "HTTP/1.1 405 Not Allowed"
+		body = "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+	case parsedReq.URL != nil && (parsedReq.URL.Path == "/" || parsedReq.URL.Path == "/index.html"):
+		statusLine = "HTTP/1.1 200 OK"
+		body = "<!DOCTYPE html>\n<html>\n<head><title>Welcome to nginx!</title></head>\n<body>\n<h1>Welcome to nginx!</h1>\n<p>If you see this page, the nginx web server is successfully installed and working.</p>\n</body>\n</html>\n"
+	default:
+		statusLine = "HTTP/1.1 404 Not Found"
+		body = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+	}
+
 	resp := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n\r\n%s",
-		time.Now().UTC().Format(time.RFC1123),
-		len(body),
-		body,
+		"%s\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		statusLine, dateHdr, len(body),
 	)
 	_, _ = clientConn.Write([]byte(resp))
+	if parsedReq == nil || parsedReq.Method != http.MethodHead {
+		_, _ = clientConn.Write([]byte(body))
+	}
 }
 
-// GenerateSelfSignedCert creates an ephemeral ECDSA P-256 TLS certificate for a given SNI host (useful for testing & self-hosted setups).
+// GenerateSelfSignedCert creates an ephemeral ECDSA P-256 certificate ONLY for dev/local testing.
+// Production deployments MUST supply a genuine CA-issued certificate (e.g., Let's Encrypt) or run behind nginx/Caddy.
 func GenerateSelfSignedCert(host string) (tls.Certificate, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

@@ -3,7 +3,12 @@ package carrier
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"strings"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
 	"github.com/mirage-vpn/mirage/pkg/desync"
@@ -11,9 +16,26 @@ import (
 
 const carrierTagTLS = "tls-mimic"
 
-// TLSMimicServer wraps Sub16KHTTPServer inside genuine TLS 1.3 with SilentMirror fallback.
-// Every ephemeral TLS socket stays strictly below the 16KB TSPU saturation point while
-// appearing as standard browser HTTPS traffic to any passive or active DPI observer.
+// ParseUTLSFingerprint maps a human-readable browser name to an authentic refraction-networking/utls ClientHelloID.
+// Eliminates Go's recognizable crypto/tls JA3/JA4 fingerprint in favor of genuine browser ClientHello profiles.
+func ParseUTLSFingerprint(name string) utls.ClientHelloID {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "firefox":
+		return utls.HelloFirefox_Auto
+	case "ios":
+		return utls.HelloIOS_Auto
+	case "safari":
+		return utls.HelloSafari_Auto
+	case "randomized", "random":
+		return utls.HelloRandomizedALPN
+	default: // "chrome" or empty
+		return utls.HelloChrome_Auto
+	}
+}
+
+// TLSMimicServer wraps Sub16KHTTPServer inside TLS 1.3 with RFC-accurate SilentMirror fallback.
+// Note: Production deployments MUST supply a genuine CA-issued certificate (Let's Encrypt / ACME)
+// or terminate TLS via a real nginx/Caddy front proxy.
 type TLSMimicServer struct {
 	Inner     *Sub16KHTTPServer
 	TLSConfig *tls.Config
@@ -37,19 +59,44 @@ func (s *TLSMimicServer) Serve(ctx context.Context, rawLn net.Listener) error {
 	return s.Inner.Serve(ctx, tlsLn)
 }
 
-// NewTLSMimicClient creates a Sub-16KB TLS 1.3 carrier client with customizable SNI and ClientHello splitting.
-func NewTLSMimicClient(serverAddr, sni string, insecureSkipVerify bool, pub *mcrypto.PublicBundle, circular *desync.AutoCircular) *Sub16KHTTPClient {
+// NewTLSMimicClient creates a TLS 1.3 carrier client using authentic browser uTLS fingerprints
+// (Chrome / Firefox / iOS / Safari / Randomized) instead of Go's standard crypto/tls fingerprint.
+func NewTLSMimicClient(
+	serverAddr string,
+	sni string,
+	fingerprint string,
+	insecureSkipVerify bool,
+	pub *mcrypto.PublicBundle,
+	circular *desync.AutoCircular,
+) *Sub16KHTTPClient {
 	if sni == "" {
 		sni = "cdn.edge-metrics.net"
 	}
+	helloID := ParseUTLSFingerprint(fingerprint)
 	c := NewSub16KHTTPClient(serverAddr, sni, pub, circular)
 	c.CarrierTag = carrierTagTLS
-	c.SplitPoints = []int{5, 24} // Cooperative ClientHello record split
-	c.TLSConfig = &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		ServerName:         sni,
-		InsecureSkipVerify: insecureSkipVerify,
-		NextProtos:         []string{"http/1.1"},
+	c.SplitPoints = []int{5, 24}
+
+	c.CustomDial = func(ctx context.Context, addr string) (net.Conn, error) {
+		d := &net.Dialer{Timeout: 5 * time.Second}
+		rawConn, err := d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		wrapped := &firstWriteSplitConn{
+			Conn:        rawConn,
+			splitPoints: c.SplitPoints,
+		}
+		uCfg := &utls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: insecureSkipVerify,
+		}
+		uConn := utls.UClient(wrapped, uCfg, helloID)
+		if err := uConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("utls(%s) handshake: %w", helloID.Str(), err)
+		}
+		return uConn, nil
 	}
 	return c
 }

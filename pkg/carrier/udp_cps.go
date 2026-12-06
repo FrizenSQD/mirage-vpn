@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	carrierTagUDP     = "udp-cps"
-	udpTypeHandshake  = 0xA1
-	udpTypeAccept     = 0xA2
-	udpTypeData       = 0xA3
+	carrierTagUDP      = "udp-cps"
+	udpTypeHandshake   = 0xA1
+	udpTypeAccept      = 0xA2
+	udpTypeData        = 0xA3
 	udpHeaderBucketSec = 60
 )
 
@@ -42,14 +42,13 @@ func BuildCPSDecoys(decoyHost string) [][]byte {
 }
 
 func buildQUICInitialDecoy() []byte {
-	// QUIC v1 Initial Long Header: 1100 0011 (0xC3), Version 0x00000001, 8B DCID, 8B SCID.
 	pkt := make([]byte, 1200)
 	_, _ = rand.Read(pkt)
 	pkt[0] = 0xC3
 	binary.BigEndian.PutUint32(pkt[1:5], 0x00000001)
-	pkt[5] = 8  // DCID len
-	pkt[14] = 8 // SCID len
-	pkt[23] = 0 // Token len
+	pkt[5] = 8
+	pkt[14] = 8
+	pkt[23] = 0
 	return pkt
 }
 
@@ -57,7 +56,6 @@ func buildDNSQueryDecoy(host string) []byte {
 	var pkt []byte
 	var tx [2]byte
 	_, _ = rand.Read(tx[:])
-	// Header: TxID, Flags=0x0100 (Standard Query, RD=1), QDCOUNT=1, AN/NS/AR=0
 	pkt = append(pkt, tx[0], tx[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
 	for _, label := range strings.Split(host, ".") {
 		if len(label) == 0 || len(label) > 63 {
@@ -66,23 +64,22 @@ func buildDNSQueryDecoy(host string) []byte {
 		pkt = append(pkt, byte(len(label)))
 		pkt = append(pkt, label...)
 	}
-	pkt = append(pkt, 0x00, 0x00, 0x01, 0x00, 0x01) // QTYPE=A, QCLASS=IN
+	pkt = append(pkt, 0x00, 0x00, 0x01, 0x00, 0x01)
 	return pkt
 }
 
 func buildSTUNBindingDecoy() []byte {
 	pkt := make([]byte, 20)
-	binary.BigEndian.PutUint16(pkt[0:2], 0x0001)       // Binding Request
-	binary.BigEndian.PutUint16(pkt[2:4], 0x0000)       // Message Length = 0
-	binary.BigEndian.PutUint32(pkt[4:8], 0x2112A442)   // STUN Magic Cookie
-	_, _ = rand.Read(pkt[8:20])                        // 96-bit Transaction ID
+	binary.BigEndian.PutUint16(pkt[0:2], 0x0001)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x0000)
+	binary.BigEndian.PutUint32(pkt[4:8], 0x2112A442)
+	_, _ = rand.Read(pkt[8:20])
 	return pkt
 }
 
-// dynamicUDPHeader derives a rotating 4-byte wire header from (PSK || timeBucket), eliminating static WireGuard headers.
 func dynamicUDPHeader(psk []byte, bucket int64) [4]byte {
 	h := sha3.New256()
-	h.Write([]byte("mirage-v1-udp-hdr|"))
+	h.Write([]byte("mirage-v2-udp-hdr|"))
 	h.Write(psk)
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], uint64(bucket))
@@ -107,12 +104,11 @@ func matchDynamicUDPHeader(psk []byte, hdr []byte, now time.Time) bool {
 	return false
 }
 
-// wrapUDPPacket adds dynamic 4B header + random S-prefix junk (AWG2 style) + masked type/length.
 func wrapUDPPacket(psk []byte, pktType byte, payload []byte) []byte {
 	hdr := dynamicUDPHeader(psk, time.Now().Unix()/udpHeaderBucketSec)
 	var rb [1]byte
 	_, _ = rand.Read(rb[:])
-	junkLen := 8 + int(rb[0]%29) // 8..36 bytes random prefix per packet
+	junkLen := 8 + int(rb[0]%29)
 	junk := make([]byte, junkLen)
 	_, _ = rand.Read(junk)
 
@@ -139,7 +135,7 @@ func unwrapUDPPacket(psk []byte, raw []byte, now time.Time) (pktType byte, paylo
 }
 
 // UDPCPSServer listens on UDP, silently dropping all unauthorized probes (0-byte response),
-// while handling MIRAGE PQ handshakes and SCL packets disguised with dynamic headers + random junk prefixes.
+// and routes data packets via randomized per-packet masked SessionID tags (zero cleartext SessionID on wire!).
 type UDPCPSServer struct {
 	Store            *SessionStore
 	SilentDropsCount atomic.Uint64
@@ -174,7 +170,6 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 		}
 		pktType, payload, ok := unwrapUDPPacket(s.Store.Identity.PSK, buf[:n], time.Now())
 		if !ok {
-			// Active scanner or CPS decoy packet: complete silence!
 			s.SilentDropsCount.Add(1)
 			continue
 		}
@@ -205,16 +200,19 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 			s.peers[sid] = remote
 			s.peerMu.Unlock()
 
-			// Send ServerAccept wrapped in dynamic UDP header.
 			resp := wrapUDPPacket(s.Store.Identity.PSK, udpTypeAccept, acceptWire)
 			_, _ = conn.WriteToUDP(resp, remote)
 
-			// Start downlink pump for this UDP peer.
 			go s.pumpDownlink(ctx, conn, sess)
 
 		case udpTypeData:
-			sid, pErr := mcrypto.PeekSessionID(payload)
-			if pErr != nil {
+			if len(payload) < mcrypto.UDPRouteSize+mcrypto.WireOverhead {
+				s.SilentDropsCount.Add(1)
+				continue
+			}
+			sid, rErr := mcrypto.UnmaskUDPSessionRoute(s.Store.Identity.PSK, payload[:mcrypto.UDPRouteSize])
+			if rErr != nil {
+				s.SilentDropsCount.Add(1)
 				continue
 			}
 			sess := s.Store.Get(sid)
@@ -222,18 +220,22 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			// Support seamless client IP/port roaming (like WireGuard/QUIC)!
 			s.peerMu.Lock()
 			s.peers[sid] = remote
 			s.peerMu.Unlock()
-			_ = sess.IngestWirePacket(payload)
+			_ = sess.IngestWirePacket(payload[mcrypto.UDPRouteSize:])
 		}
 	}
 }
 
 func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess *session.Session) {
+	defer func() {
+		s.peerMu.Lock()
+		delete(s.peers, sess.ID)
+		s.peerMu.Unlock()
+	}()
 	for {
-		batch, err := sess.PopOutboundBatch(ctx, 1200, 50*time.Millisecond)
+		batch, err := sess.PopOutboundBatch(ctx, 1200, 100*time.Millisecond)
 		if err != nil {
 			return
 		}
@@ -250,7 +252,7 @@ func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess
 	}
 }
 
-// UDPCPSClient transmits CPS I1-I3 decoy bursts followed by PQ-encrypted SCL traffic over UDP.
+// UDPCPSClient transmits CPS I1-I3 decoys followed by unlinkable PQ-encrypted SCL traffic over UDP.
 type UDPCPSClient struct {
 	ServerAddr string
 	DecoyHost  string
@@ -265,7 +267,6 @@ func NewUDPCPSClient(serverAddr, decoyHost string, pub *mcrypto.PublicBundle) *U
 	}
 }
 
-// HandshakeAndRun emits CPS I1-I3 decoys, completes the 1-RTT PQ handshake over UDP, and returns an active session.
 func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *net.UDPConn, error) {
 	raddr, err := net.ResolveUDPAddr("udp", c.ServerAddr)
 	if err != nil {
@@ -276,16 +277,14 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 		return nil, nil, err
 	}
 
-	// Step 1: Emit AmneziaWG 2.0-style CPS I1..I3 decoy chain (QUIC Initial, DNS, STUN).
 	for _, decoy := range BuildCPSDecoys(c.DecoyHost) {
 		_, _ = conn.Write(decoy)
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Step 2: PQ Hybrid Handshake wrapped in dynamic rotating header + random junk prefix.
 	var sid [mcrypto.SessionIDSize]byte
 	_, _ = rand.Read(sid[:])
-	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v1-udp"))
+	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v2-udp"))
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err
@@ -331,16 +330,22 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 		return nil, nil, err
 	}
 
-	// Bidirectional pumps.
 	go func() {
 		defer conn.Close()
 		for {
-			batch, bErr := sess.PopOutboundBatch(ctx, 1200, 40*time.Millisecond)
+			batch, bErr := sess.PopOutboundBatch(ctx, 1200, 100*time.Millisecond)
 			if bErr != nil {
 				return
 			}
 			for _, wire := range batch {
-				_, _ = conn.Write(wrapUDPPacket(c.Pub.PSK, udpTypeData, wire))
+				route, rErr := mcrypto.MaskUDPSessionRoute(c.Pub.PSK, sess.ID)
+				if rErr != nil {
+					continue
+				}
+				combined := make([]byte, 0, len(route)+len(wire))
+				combined = append(combined, route[:]...)
+				combined = append(combined, wire...)
+				_, _ = conn.Write(wrapUDPPacket(c.Pub.PSK, udpTypeData, combined))
 			}
 		}
 	}()

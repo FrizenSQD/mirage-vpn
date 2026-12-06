@@ -27,7 +27,8 @@ import (
 
 const (
 	carrierTagHTTP = "sub16k-http"
-	httpHeaderEst  = 820 // conservative budget allowance for request+response HTTP headers
+	httpHeaderEst  = 820
+	keepAliveCap   = 256 * 1024 // Reuse keep-alive socket up to 256KB when NOT in 16KB-evasion mode
 )
 
 var decoyURIs = []string{
@@ -50,16 +51,24 @@ func randomPick(list []string) string {
 	return list[int(b[0])%len(list)]
 }
 
+func jitterDuration(base time.Duration) time.Duration {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	// ±25% jitter to prevent periodic beaconing signatures.
+	factor := 0.75 + (float64(binary.BigEndian.Uint16(b[:]))/65535.0)*0.50
+	return time.Duration(float64(base) * factor)
+}
+
 func entropyExpansionFactor(m entropy.Mode) float64 {
 	switch m {
 	case entropy.ModeASCIIPrintable:
-		return 2.35
+		return 2.45
 	case entropy.ModeJSONMimic:
-		return 1.55
+		return 1.60
 	case entropy.ModeBalanced:
-		return 1.38
+		return 1.42
 	default:
-		return 1.02
+		return 1.04
 	}
 }
 
@@ -85,13 +94,13 @@ func decodeGID(val string) (maskedSID [mcrypto.SessionIDSize]byte, reqType byte,
 	return maskedSID, reqType, entMode, maxDown, nil
 }
 
-// Sub16KHTTPServer accepts ephemeral Sub-16KB HTTP/HTTPS carriers and transparently redirects
-// any unauthorized or active-probing connections through SilentMirror.
+// Sub16KHTTPServer accepts both short-lived Sub-16KB (Connection: close) and high-throughput
+// HTTP/1.1 Keep-Alive carriers, redirecting all unauthorized probes through RFC-accurate SilentMirror.
 type Sub16KHTTPServer struct {
-	Store       *SessionStore
-	DecoyAddr   string
-	CarrierTag  string
-	TLSConfig   *tls.Config
+	Store               *SessionStore
+	DecoyAddr           string
+	CarrierTag          string
+	TLSConfig           *tls.Config
 	ActiveProbesBlocked atomic.Uint64
 	RequestsHandled     atomic.Uint64
 }
@@ -104,7 +113,6 @@ func NewSub16KHTTPServer(store *SessionStore, decoyAddr string) *Sub16KHTTPServe
 	}
 }
 
-// Serve accepts incoming connections on ln until ctx is cancelled or ln is closed.
 func (s *Sub16KHTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 	go func() {
 		<-ctx.Done()
@@ -131,153 +139,181 @@ type teeReader struct {
 
 func (t *teeReader) Read(p []byte) (int, error) {
 	n, err := t.r.Read(p)
-	if n > 0 {
+	if n > 0 && t.buf != nil {
 		t.buf.Write(p[:n])
 	}
 	return n, err
 }
 
 func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-
 	var captured bytes.Buffer
-	br := bufio.NewReaderSize(&teeReader{r: conn, buf: &captured}, 4096)
+	tr := &teeReader{r: conn, buf: &captured}
+	br := bufio.NewReaderSize(tr, 4096)
+	authedConn := false
 
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		// Non-HTTP probe (e.g. nmap/raw scanner) -> SilentMirror!
-		s.ActiveProbesBlocked.Add(1)
-		SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
-		return
-	}
+	for {
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			if !authedConn {
+				// First request was malformed / raw binary garbage -> genuine nginx 400 Bad Request (or DecoyAddr)!
+				s.ActiveProbesBlocked.Add(1)
+				SilentMirror(conn, captured.Bytes(), nil, s.DecoyAddr)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
 
-	gaCookie, err1 := req.Cookie("_ga")
-	gidCookie, err2 := req.Cookie("_gid")
-	if err1 != nil || err2 != nil {
-		s.ActiveProbesBlocked.Add(1)
-		SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
-		return
-	}
-
-	token, err := base64.RawURLEncoding.DecodeString(gaCookie.Value)
-	if err != nil || !mcrypto.VerifyStealthToken(s.Store.Identity.PSK, s.CarrierTag, token, time.Now(), s.Store.ReplayCache) {
-		// Invalid or replayed StealthToken -> SilentMirror (zero VPN oracle leakage!).
-		s.ActiveProbesBlocked.Add(1)
-		SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
-		return
-	}
-
-	maskedSID, reqType, entMode, maxDownWire, err := decodeGID(gidCookie.Value)
-	if err != nil {
-		s.ActiveProbesBlocked.Add(1)
-		SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(req.Body, 32768))
-	_ = req.Body.Close()
-	if err != nil {
-		_ = conn.Close()
-		return
-	}
-	defer conn.Close()
-	s.RequestsHandled.Add(1)
-
-	switch reqType {
-	case 'h': // 1-RTT PQ Hybrid Handshake
-		hsCodec := entropy.NewCodec(s.Store.Identity.PSK)
-		initWire, decErr := hsCodec.Decode(entMode, body)
-		if decErr != nil {
+		gaCookie, err1 := req.Cookie("_ga")
+		gidCookie, err2 := req.Cookie("_gid")
+		if err1 != nil || err2 != nil {
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
+			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 			return
 		}
-		polBytes, _ := s.Store.DefaultPolicy.Marshal()
-		acceptWire, keys, sid, _, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
-		if hsErr != nil {
+
+		token, err := base64.RawURLEncoding.DecodeString(gaCookie.Value)
+		if err != nil || !mcrypto.VerifyStealthToken(s.Store.Identity.PSK, s.CarrierTag, token, time.Now(), s.Store.ReplayCache) {
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
+			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 			return
 		}
-		sess, sErr := session.NewSession(sid, keys, false, s.Store.DefaultPolicy)
-		if sErr != nil {
-			return
-		}
-		s.Store.Put(sess)
 
-		respBody := hsCodec.Encode(entMode, acceptWire)
-		s.writeHTTP200(conn, respBody, false)
-
-	case 'd', 'u', 'p': // Duplex / Uplink-only / Downlink-poll
-		sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
-		sess := s.Store.Get(sid)
-		if sess == nil {
+		maskedSID, reqType, entMode, maxDownWire, err := decodeGID(gidCookie.Value)
+		if err != nil {
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
+			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 			return
 		}
 
-		if len(body) > 0 {
-			packed, decErr := sess.Codec().Decode(entMode, body)
-			if decErr == nil {
-				pkts, uErr := UnpackBatch(packed)
-				if uErr == nil {
-					for _, pkt := range pkts {
-						_ = sess.IngestWirePacket(pkt)
+		body, err := io.ReadAll(io.LimitReader(req.Body, 65536))
+		_ = req.Body.Close()
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
+
+		// Once the first request on this TCP socket is cryptographically verified, stop capturing raw bytes.
+		authedConn = true
+		tr.buf = nil
+		s.RequestsHandled.Add(1)
+
+		keepAlive := strings.EqualFold(req.Header.Get("Connection"), "keep-alive")
+
+		switch reqType {
+		case 'h': // 1-RTT PQ Hybrid Handshake
+			hsCodec := entropy.NewCodec(s.Store.Identity.PSK)
+			initWire, decErr := hsCodec.Decode(entMode, body)
+			if decErr != nil {
+				s.ActiveProbesBlocked.Add(1)
+				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+				return
+			}
+			polBytes, _ := s.Store.DefaultPolicy.Marshal()
+			acceptWire, keys, sid, _, hsErr := mcrypto.ServerProcessHandshake(s.Store.Identity, initWire, polBytes)
+			if hsErr != nil {
+				s.ActiveProbesBlocked.Add(1)
+				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+				return
+			}
+			sess, sErr := session.NewSession(sid, keys, false, s.Store.DefaultPolicy)
+			if sErr != nil {
+				_ = conn.Close()
+				return
+			}
+			s.Store.Put(sess)
+
+			respBody := hsCodec.Encode(entMode, acceptWire)
+			s.writeHTTP200(conn, respBody, false, false)
+			_ = conn.Close()
+			return
+
+		case 'd', 'u', 'p':
+			sid := MaskSessionID(s.Store.Identity.PSK, token, maskedSID)
+			sess := s.Store.Get(sid)
+			if sess == nil {
+				s.ActiveProbesBlocked.Add(1)
+				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+				return
+			}
+			sess.Touch()
+
+			if len(body) > 0 {
+				packed, decErr := sess.Codec().Decode(entMode, body)
+				if decErr == nil {
+					pkts, uErr := UnpackBatch(packed)
+					if uErr == nil {
+						for _, pkt := range pkts {
+							_ = sess.IngestWirePacket(pkt)
+						}
 					}
 				}
 			}
-		}
 
-		if reqType == 'u' {
-			// Uplink-only (Asymmetric XHTTP mode): return tiny JSON ack and close immediately.
-			s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false)
+			if reqType == 'u' {
+				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, keepAlive)
+				if !keepAlive {
+					_ = conn.Close()
+					return
+				}
+				continue
+			}
+
+			expFactor := entropyExpansionFactor(entMode)
+			maxDown := int(maxDownWire)
+			if maxDown < 512 {
+				maxDown = 4096
+			}
+			maxRawDown := int(float64(maxDown) / expFactor)
+			if maxRawDown < 384 {
+				maxRawDown = 384
+			}
+
+			waitDur := 25 * time.Millisecond
+			if reqType == 'p' {
+				// Long-poll gently (up to 600ms) so idle/low-rate streams need very few HTTP requests!
+				waitDur = 600 * time.Millisecond
+			}
+			batch, _ := sess.PopOutboundBatch(ctx, maxRawDown, waitDur)
+			var respBody []byte
+			if len(batch) > 0 {
+				respBody = sess.Codec().Encode(entMode, PackBatch(batch))
+			} else {
+				respBody = []byte(`{"status":"idle"}`)
+			}
+			s.writeHTTP200(conn, respBody, sess.HasPendingOutbound(), keepAlive)
+			if !keepAlive {
+				_ = conn.Close()
+				return
+			}
+
+		default:
+			s.ActiveProbesBlocked.Add(1)
+			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
 			return
 		}
-
-		// Calculate safe raw downlink size so encoded HTTP response keeps total TCP bytes strictly < 16KB!
-		expFactor := entropyExpansionFactor(entMode)
-		maxDown := int(maxDownWire)
-		if maxDown < 512 {
-			maxDown = 4096
-		}
-		maxRawDown := int(float64(maxDown) / expFactor)
-		if maxRawDown < 384 {
-			maxRawDown = 384
-		}
-
-		waitDur := 25 * time.Millisecond
-		if reqType == 'p' || len(body) == 0 {
-			waitDur = 140 * time.Millisecond
-		}
-		batch, _ := sess.PopOutboundBatch(ctx, maxRawDown, waitDur)
-		var respBody []byte
-		if len(batch) > 0 {
-			respBody = sess.Codec().Encode(entMode, PackBatch(batch))
-		} else {
-			respBody = []byte(`{"status":"idle"}`)
-		}
-		s.writeHTTP200(conn, respBody, sess.HasPendingOutbound())
-
-	default:
-		s.ActiveProbesBlocked.Add(1)
-		SilentMirror(conn, captured.Bytes(), s.DecoyAddr)
 	}
 }
 
-func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool) {
+func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool, keepAlive bool) {
 	etagPrefix := "e"
 	if hasMore {
 		etagPrefix = "m"
 	}
+	connHdr := "close"
+	if keepAlive {
+		connHdr = "keep-alive"
+	}
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	resp := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nETag: \"%s-%x\"\r\nConnection: close\r\n\r\n",
-		time.Now().UTC().Format(time.RFC1123),
+		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nETag: \"%s-%x\"\r\nConnection: %s\r\n\r\n",
+		time.Now().UTC().Format(http.TimeFormat),
 		len(body),
 		etagPrefix,
 		rnd,
+		connHdr,
 	)
 	_, _ = conn.Write([]byte(resp))
 	if len(body) > 0 {
@@ -285,17 +321,27 @@ func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool
 	}
 }
 
-// Sub16KHTTPClient drives an SCL session across a pool of short-lived <16KB HTTP/HTTPS TCP sockets.
+// DialFunc allows plugging in custom dialers such as browser uTLS (HelloChrome_Auto / HelloFirefox_Auto).
+type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
+
+// Sub16KHTTPClient drives an SCL session with:
+//   - Zero idle TCP connection spam (event-driven wakeup + exponential backoff when no streams are active)
+//   - Adaptive transport mode: HTTP/1.1 Keep-Alive by default for high WAN throughput (60-100ms RTT),
+//     OR strict Sub-16KB ephemeral rotation (Evade16KB=true, either pre-configured or auto-activated by AutoCircular on stall!)
+//   - Typed network error classification via desync.ClassifyNetError (no fragile string matching).
 type Sub16KHTTPClient struct {
 	ServerAddr  string
 	DecoyHost   string
 	Pub         *mcrypto.PublicBundle
-	TLSConfig   *tls.Config // nil = plain HTTP/TCP; non-nil = TLS-Mimic over HTTPS
+	TLSConfig   *tls.Config // fallback Go TLS only when CustomDial is nil
+	CustomDial  DialFunc    // browser uTLS dialer (Chrome/Firefox/iOS/Safari)
 	CarrierTag  string
 	SplitPoints []int
 	Circular    *desync.AutoCircular
 
-	// Telemetry counters for proof and observability.
+	evade16KB atomic.Bool
+
+	// Telemetry counters
 	CarriersOpened    atomic.Uint64
 	MaxBytesPerSocket atomic.Uint64
 	TotalWireBytes    atomic.Uint64
@@ -305,7 +351,7 @@ func NewSub16KHTTPClient(serverAddr, decoyHost string, pub *mcrypto.PublicBundle
 	if decoyHost == "" {
 		decoyHost = "cdn.edge-metrics.net"
 	}
-	return &Sub16KHTTPClient{
+	c := &Sub16KHTTPClient{
 		ServerAddr:  serverAddr,
 		DecoyHost:   decoyHost,
 		Pub:         pub,
@@ -313,9 +359,29 @@ func NewSub16KHTTPClient(serverAddr, decoyHost string, pub *mcrypto.PublicBundle
 		SplitPoints: []int{2, 18, 42},
 		Circular:    circular,
 	}
+	// Default to strict Sub-16KB evasion mode for Sub16KHTTPClient (can be toggled to adaptive Keep-Alive via SetEvade16KB(false)).
+	c.evade16KB.Store(true)
+	return c
+}
+
+// SetEvade16KB toggles between strict <16KB ephemeral sockets (true) and WAN-optimized HTTP/1.1 Keep-Alive (false).
+// Even when started with false, detecting a 16KB stall automatically flips evade16KB back to true!
+func (c *Sub16KHTTPClient) SetEvade16KB(v bool) {
+	c.evade16KB.Store(v)
+}
+
+func (c *Sub16KHTTPClient) IsEvade16KB() bool {
+	return c.evade16KB.Load()
+}
+
+func (c *Sub16KHTTPClient) usesTLS() bool {
+	return c.CustomDial != nil || c.TLSConfig != nil
 }
 
 func (c *Sub16KHTTPClient) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if c.CustomDial != nil {
+		return c.CustomDial(ctx, addr)
+	}
 	d := &net.Dialer{Timeout: 5 * time.Second}
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -324,7 +390,6 @@ func (c *Sub16KHTTPClient) dial(ctx context.Context, addr string) (net.Conn, err
 	if c.TLSConfig == nil {
 		return rawConn, nil
 	}
-	// Wrap raw TCP socket with cooperative first-write splitter before TLS ClientHello!
 	wrapped := &firstWriteSplitConn{
 		Conn:        rawConn,
 		splitPoints: c.SplitPoints,
@@ -337,13 +402,13 @@ func (c *Sub16KHTTPClient) dial(ctx context.Context, addr string) (net.Conn, err
 	return tlsConn, nil
 }
 
-// Handshake establishes a 1-RTT Post-Quantum (X25519 + ML-KEM-768) SCL session over a single <16KB HTTP carrier.
+// Handshake establishes a 1-RTT Post-Quantum (X25519 + ML-KEM-768) SCL session.
 func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, error) {
 	var sid [mcrypto.SessionIDSize]byte
 	if _, err := rand.Read(sid[:]); err != nil {
 		return nil, err
 	}
-	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v1"))
+	initWire, cState, err := mcrypto.ClientStartHandshake(c.Pub, sid, []byte("mirage-v2"))
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +416,7 @@ func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, err
 	entMode := entropy.ModeBalanced
 	if c.Circular != nil {
 		entMode = c.Circular.Current().Policy.Entropy
-		if entMode == entropy.ModeRaw && c.TLSConfig == nil {
+		if entMode == entropy.ModeRaw && !c.usesTLS() {
 			entMode = entropy.ModeBalanced
 		}
 	}
@@ -380,7 +445,7 @@ func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, err
 	return session.NewSession(sid, keys, true, pol)
 }
 
-// Run pumps bidirectional SCL traffic across ephemeral Sub-16KB carriers until ctx or session closes.
+// Run pumps bidirectional SCL traffic across carriers until ctx or session closes.
 func (c *Sub16KHTTPClient) Run(ctx context.Context, sess *session.Session, workers int) {
 	if workers <= 0 {
 		workers = 4
@@ -396,8 +461,30 @@ func (c *Sub16KHTTPClient) Run(ctx context.Context, sess *session.Session, worke
 	wg.Wait()
 }
 
+type persistentConn struct {
+	conn       net.Conn
+	br         *bufio.Reader
+	totalBytes int
+	openedAt   time.Time
+}
+
+func (pc *persistentConn) close() {
+	if pc != nil && pc.conn != nil {
+		_ = pc.conn.Close()
+		pc.conn = nil
+	}
+}
+
 func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session, workerID int) {
 	moreHint := false
+	idleBackoff := 200 * time.Millisecond
+	var keepConn *persistentConn
+	defer func() {
+		if keepConn != nil {
+			keepConn.close()
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -407,18 +494,40 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		default:
 		}
 
+		// ZERO IDLE SPAM: When no streams are active and outbound queue is empty, sleep on event-driven wakeup!
+		if !sess.HasActiveStreams() && !sess.HasPendingOutbound() && !moreHint {
+			if keepConn != nil {
+				keepConn.close()
+				keepConn = nil
+			}
+			// Worker 0 wakes only on real activity or rare 30s jittered check; other workers sleep indefinitely until activity.
+			waitWindow := 60 * time.Second
+			if workerID == 0 {
+				waitWindow = jitterDuration(30 * time.Second)
+			}
+			woke := sess.WaitActivity(ctx, waitWindow)
+			if !woke {
+				continue // Still completely idle -> open ZERO TCP connections!
+			}
+			idleBackoff = 150 * time.Millisecond
+		}
+
 		pol := sess.Policy()
 		entMode := pol.Entropy
-		if c.TLSConfig == nil && entMode == entropy.ModeRaw {
+		if !c.usesTLS() && entMode == entropy.ModeRaw {
 			entMode = entropy.ModeBalanced
 		}
+		evade := c.evade16KB.Load()
 		budget := pol.NextCarrierBudget()
-		if budget > 14200 {
+		if evade && budget > 13800 {
 			budget = 13200
+		}
+		if !evade {
+			// High-speed WAN Keep-Alive chunk size per HTTP exchange (larger chunks -> far fewer RTTs!).
+			budget = 32768
 		}
 		expFactor := entropyExpansionFactor(entMode)
 
-		// Split the <16KB budget between uplink and downlink so (req + resp) NEVER reaches 16,384 bytes!
 		usableWire := budget - httpHeaderEst
 		if usableWire < 1600 {
 			usableWire = 1600
@@ -429,17 +538,38 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 			maxRawUp = 400
 		}
 
-		// Worker 0 acts as active poller even when idle; workers 1..N wake up on outbound data or moreHint.
 		waitOut := 12 * time.Millisecond
 		if workerID > 0 && !moreHint {
-			waitOut = 80 * time.Millisecond
+			waitOut = 100 * time.Millisecond
 		}
 		outBatch, err := sess.PopOutboundBatch(ctx, maxRawUp, waitOut)
 		if err != nil {
 			return
 		}
-		if len(outBatch) == 0 && workerID > 0 && !moreHint {
-			continue
+		if len(outBatch) == 0 && !moreHint {
+			if workerID > 0 {
+				// Secondary workers never issue idle polls!
+				continue
+			}
+			if !sess.HasActiveStreams() {
+				continue
+			}
+			// Worker 0 with an active quiet stream: gentle exponential backoff with jitter (150ms -> 2.5s).
+			if sess.WaitActivity(ctx, jitterDuration(idleBackoff)) {
+				// Woken by fresh outbound data; loop immediately to pick it up.
+				if sess.HasPendingOutbound() {
+					idleBackoff = 150 * time.Millisecond
+					continue
+				}
+			}
+			if idleBackoff < 2500*time.Millisecond {
+				idleBackoff = idleBackoff * 2
+				if idleBackoff > 2500*time.Millisecond {
+					idleBackoff = 2500 * time.Millisecond
+				}
+			}
+		} else {
+			idleBackoff = 150 * time.Millisecond
 		}
 
 		var reqBody []byte
@@ -450,22 +580,45 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 			reqType = 'p'
 		}
 
-		// Remaining wire budget strictly bounds server downlink bytes on this socket.
 		maxDownWire := usableWire - len(reqBody)
 		if maxDownWire < 600 {
 			maxDownWire = 600
 		}
-		if maxDownWire > 12000 {
-			maxDownWire = 12000
+		if evade && maxDownWire > 11800 {
+			maxDownWire = 11800
+		}
+		if maxDownWire > 60000 {
+			maxDownWire = 60000
 		}
 
-		respBody, hasMore, wireBytes, err := c.doSingleRequest(ctx, c.ServerAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+		var respBody []byte
+		var hasMore bool
+		var wireBytes int
+		if evade {
+			if keepConn != nil {
+				keepConn.close()
+				keepConn = nil
+			}
+			respBody, hasMore, wireBytes, err = c.doSingleRequest(ctx, c.ServerAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+		} else {
+			respBody, hasMore, wireBytes, keepConn, err = c.doKeepAliveRequest(ctx, keepConn, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+		}
+
 		if err != nil {
+			if keepConn != nil {
+				keepConn.close()
+				keepConn = nil
+			}
+			// Typed network error classification (never fragile string matching!).
+			errKind := desync.ClassifyNetError(err)
 			if c.Circular != nil {
-				if strings.Contains(err.Error(), "reset") || strings.Contains(err.Error(), "EOF") {
+				switch errKind {
+				case desync.ErrKindReset:
 					st := c.Circular.ReportRST()
 					sess.UpdatePolicy(st.Policy)
-				} else if strings.Contains(err.Error(), "timeout") {
+				case desync.ErrKindTimeout:
+					// Stall detected -> auto-engage strict Sub-16KB evasion!
+					c.evade16KB.Store(true)
 					st := c.Circular.ReportStall(wireBytes)
 					sess.UpdatePolicy(st.Policy)
 				}
@@ -488,10 +641,70 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 					for _, pkt := range pkts {
 						_ = sess.IngestWirePacket(pkt)
 					}
+					idleBackoff = 150 * time.Millisecond
 				}
 			}
 		}
 	}
+}
+
+func (c *Sub16KHTTPClient) recordSocketBytes(totalWire int, newSocket bool) {
+	if newSocket {
+		c.CarriersOpened.Add(1)
+	}
+	c.TotalWireBytes.Add(uint64(totalWire))
+	for {
+		cur := c.MaxBytesPerSocket.Load()
+		if uint64(totalWire) <= cur {
+			break
+		}
+		if c.MaxBytesPerSocket.CompareAndSwap(cur, uint64(totalWire)) {
+			break
+		}
+	}
+}
+
+func (c *Sub16KHTTPClient) buildHTTPRequest(
+	reqType byte,
+	sid [mcrypto.SessionIDSize]byte,
+	entMode entropy.Mode,
+	maxDownWire uint16,
+	body []byte,
+	keepAlive bool,
+) (method string, rawReq []byte, err error) {
+	token, err := mcrypto.GenerateStealthToken(c.Pub.PSK, c.CarrierTag, time.Now())
+	if err != nil {
+		return "", nil, err
+	}
+	maskedSID := MaskSessionID(c.Pub.PSK, token[:], sid)
+	ga := base64.RawURLEncoding.EncodeToString(token[:])
+	gid := encodeGID(maskedSID, reqType, entMode, maxDownWire)
+
+	method = "POST"
+	if len(body) == 0 && reqType == 'p' {
+		method = "GET"
+	}
+	connHdr := "close"
+	if keepAlive {
+		connHdr = "keep-alive"
+	}
+	var rnd [3]byte
+	_, _ = rand.Read(rnd[:])
+	uri := fmt.Sprintf("%s?v=4&r=%x", randomPick(decoyURIs), rnd)
+
+	var reqBuf bytes.Buffer
+	fmt.Fprintf(&reqBuf, "%s %s HTTP/1.1\r\n", method, uri)
+	fmt.Fprintf(&reqBuf, "Host: %s\r\n", c.DecoyHost)
+	fmt.Fprintf(&reqBuf, "User-Agent: %s\r\n", randomPick(decoyUserAgents))
+	reqBuf.WriteString("Accept: application/json, text/plain, */*\r\n")
+	if len(body) > 0 {
+		reqBuf.WriteString("Content-Type: application/json\r\n")
+		fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n", len(body))
+	}
+	fmt.Fprintf(&reqBuf, "Cookie: _ga=%s; _gid=%s\r\n", ga, gid)
+	fmt.Fprintf(&reqBuf, "Connection: %s\r\n\r\n", connHdr)
+	reqBuf.Write(body)
+	return method, reqBuf.Bytes(), nil
 }
 
 func (c *Sub16KHTTPClient) doSingleRequest(
@@ -508,40 +721,15 @@ func (c *Sub16KHTTPClient) doSingleRequest(
 		return nil, false, 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	token, err := mcrypto.GenerateStealthToken(c.Pub.PSK, c.CarrierTag, time.Now())
+	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, false)
 	if err != nil {
 		return nil, false, 0, err
 	}
-	maskedSID := MaskSessionID(c.Pub.PSK, token[:], sid)
-	ga := base64.RawURLEncoding.EncodeToString(token[:])
-	gid := encodeGID(maskedSID, reqType, entMode, maxDownWire)
 
-	method := "POST"
-	if len(body) == 0 && reqType == 'p' {
-		method = "GET"
-	}
-	var rnd [3]byte
-	_, _ = rand.Read(rnd[:])
-	uri := fmt.Sprintf("%s?v=4&r=%x", randomPick(decoyURIs), rnd)
-
-	var reqBuf bytes.Buffer
-	fmt.Fprintf(&reqBuf, "%s %s HTTP/1.1\r\n", method, uri)
-	fmt.Fprintf(&reqBuf, "Host: %s\r\n", c.DecoyHost)
-	fmt.Fprintf(&reqBuf, "User-Agent: %s\r\n", randomPick(decoyUserAgents))
-	reqBuf.WriteString("Accept: application/json, text/plain, */*\r\n")
-	if len(body) > 0 {
-		reqBuf.WriteString("Content-Type: application/json\r\n")
-		fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n", len(body))
-	}
-	fmt.Fprintf(&reqBuf, "Cookie: _ga=%s; _gid=%s\r\n", ga, gid)
-	reqBuf.WriteString("Connection: close\r\n\r\n")
-	reqBuf.Write(body)
-
-	rawReq := reqBuf.Bytes()
 	var written int
-	if c.TLSConfig == nil && len(c.SplitPoints) > 0 {
+	if !c.usesTLS() && len(c.SplitPoints) > 0 {
 		written, err = desync.WriteSplit(conn, rawReq, c.SplitPoints, 0)
 	} else {
 		written, err = conn.Write(rawReq)
@@ -556,29 +744,84 @@ func (c *Sub16KHTTPClient) doSingleRequest(
 		return nil, false, written, err
 	}
 	defer resp.Body.Close()
-	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 32768))
+	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
 		return nil, false, written + len(rBody), err
 	}
 
-	// Track exact wire volume per socket (request + response headers + response body).
-	estRespHdr := 220
-	totalWire = written + estRespHdr + len(rBody)
-	c.CarriersOpened.Add(1)
-	c.TotalWireBytes.Add(uint64(totalWire))
-	for {
-		cur := c.MaxBytesPerSocket.Load()
-		if uint64(totalWire) <= cur {
-			break
-		}
-		if c.MaxBytesPerSocket.CompareAndSwap(cur, uint64(totalWire)) {
-			break
-		}
-	}
+	totalWire = written + 220 + len(rBody)
+	c.recordSocketBytes(totalWire, true)
 
 	etag := resp.Header.Get("ETag")
 	hasMore = strings.HasPrefix(etag, `"m-`)
 	return rBody, hasMore, totalWire, nil
+}
+
+func (c *Sub16KHTTPClient) doKeepAliveRequest(
+	ctx context.Context,
+	pc *persistentConn,
+	reqType byte,
+	sid [mcrypto.SessionIDSize]byte,
+	entMode entropy.Mode,
+	maxDownWire uint16,
+	body []byte,
+) (respBody []byte, hasMore bool, sockBytes int, nextPC *persistentConn, err error) {
+	newSocket := false
+	if pc == nil || pc.conn == nil || pc.totalBytes >= keepAliveCap || time.Since(pc.openedAt) > 45*time.Second {
+		if pc != nil {
+			pc.close()
+		}
+		conn, dErr := c.dial(ctx, c.ServerAddr)
+		if dErr != nil {
+			return nil, false, 0, nil, dErr
+		}
+		pc = &persistentConn{
+			conn:     conn,
+			br:       bufio.NewReader(conn),
+			openedAt: time.Now(),
+		}
+		newSocket = true
+	}
+
+	// Short read deadline (2.5s) detects 16KB silent blackhole stalls rapidly so AutoCircular switches to Sub-16KB!
+	_ = pc.conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+
+	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, true)
+	if err != nil {
+		pc.close()
+		return nil, false, pc.totalBytes, nil, err
+	}
+	written, err := pc.conn.Write(rawReq)
+	pc.totalBytes += written
+	if err != nil {
+		tot := pc.totalBytes
+		pc.close()
+		return nil, false, tot, nil, err
+	}
+
+	resp, err := http.ReadResponse(pc.br, &http.Request{Method: method})
+	if err != nil {
+		tot := pc.totalBytes
+		pc.close()
+		return nil, false, tot, nil, err
+	}
+	rBody, rErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	_ = resp.Body.Close()
+	pc.totalBytes += 220 + len(rBody)
+	if rErr != nil {
+		tot := pc.totalBytes
+		pc.close()
+		return nil, false, tot, nil, rErr
+	}
+
+	c.recordSocketBytes(pc.totalBytes, newSocket)
+	if resp.Close {
+		tot := pc.totalBytes
+		pc.close()
+		pc = nil
+		return rBody, strings.HasPrefix(resp.Header.Get("ETag"), `"m-`), tot, nil, nil
+	}
+	return rBody, strings.HasPrefix(resp.Header.Get("ETag"), `"m-`), pc.totalBytes, pc, nil
 }
 
 // firstWriteSplitConn splits the first outgoing write (e.g. TLS ClientHello) at Zapret-like offsets.

@@ -13,9 +13,9 @@ import (
 )
 
 // AsymSplitClient implements XHTTP-style asymmetric uplink/downlink separation on top of MIRAGE SCL:
-//   - Uplink (POST _m_t=u) flows exclusively through UplinkAddr (e.g., Relay A / Direct)
-//   - Downlink (GET _m_t=p) flows exclusively through DownlinkAddr (e.g., Relay B / CDN)
-// Both endpoints feed the same logical Session Continuity Layer while staying strictly below 16KB per TCP socket!
+//   - Uplink (POST _m_t=u) flows exclusively through UplinkAddr
+//   - Downlink (GET _m_t=p) flows exclusively through DownlinkAddr
+// Includes event-driven idle sleep so zero polling connections occur when no streams are active.
 type AsymSplitClient struct {
 	Uplink   *Sub16KHTTPClient
 	Downlink *Sub16KHTTPClient
@@ -54,9 +54,14 @@ func (a *AsymSplitClient) Run(ctx context.Context, sess *session.Session, upWork
 					return
 				default:
 				}
+				if !sess.HasPendingOutbound() && !sess.HasActiveStreams() {
+					if !sess.WaitActivity(ctx, 30*time.Second) {
+						continue
+					}
+				}
 				pol := sess.Policy()
 				entMode := pol.Entropy
-				if a.Uplink.TLSConfig == nil && entMode == entropy.ModeRaw {
+				if !a.Uplink.usesTLS() && entMode == entropy.ModeRaw {
 					entMode = entropy.ModeBalanced
 				}
 				budget := pol.NextCarrierBudget()
@@ -91,12 +96,20 @@ func (a *AsymSplitClient) Run(ctx context.Context, sess *session.Session, upWork
 					return
 				default:
 				}
+				if !sess.HasActiveStreams() && !moreHint {
+					if !sess.WaitActivity(ctx, 30*time.Second) {
+						continue
+					}
+				}
 				if id > 0 && !moreHint {
-					time.Sleep(40 * time.Millisecond)
+					time.Sleep(50 * time.Millisecond)
+					if !sess.HasActiveStreams() {
+						continue
+					}
 				}
 				pol := sess.Policy()
 				entMode := pol.Entropy
-				if a.Downlink.TLSConfig == nil && entMode == entropy.ModeRaw {
+				if !a.Downlink.usesTLS() && entMode == entropy.ModeRaw {
 					entMode = entropy.ModeBalanced
 				}
 				budget := pol.NextCarrierBudget()
@@ -104,8 +117,8 @@ func (a *AsymSplitClient) Run(ctx context.Context, sess *session.Session, upWork
 				if maxDown < 1024 {
 					maxDown = 1024
 				}
-				if maxDown > 12000 {
-					maxDown = 12000
+				if maxDown > 11800 {
+					maxDown = 11800
 				}
 				respBody, hasMore, _, err := a.Downlink.doSingleRequest(ctx, a.Downlink.ServerAddr, 'p', sess.ID, entMode, uint16(maxDown), nil)
 				if err != nil {

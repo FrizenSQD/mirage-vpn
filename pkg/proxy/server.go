@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,27 +17,32 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/shaper"
 )
 
-// ServerConfig configures a full multi-carrier MIRAGE server daemon.
+// ServerConfig configures a hardened multi-carrier MIRAGE server daemon.
 type ServerConfig struct {
-	Identity     mcrypto.IdentityConfig `json:"identity"`
-	HTTPListen   string                 `json:"http_listen"`
-	TLSListen    string                 `json:"tls_listen"`
-	UDPListen    string                 `json:"udp_listen"`
-	DecoyAddr    string                 `json:"decoy_addr"`
-	SNIHost      string                 `json:"sni_host"`
-	TLSCertFile  string                 `json:"tls_cert_file"`
-	TLSKeyFile   string                 `json:"tls_key_file"`
-	PolicyPreset string                 `json:"policy_preset"` // default | aggressive | low-entropy | tls
+	Identity               mcrypto.IdentityConfig `json:"identity"`
+	HTTPListen             string                 `json:"http_listen"`
+	TLSListen              string                 `json:"tls_listen"`
+	UDPListen              string                 `json:"udp_listen"`
+	DecoyAddr              string                 `json:"decoy_addr"`
+	SNIHost                string                 `json:"sni_host"`
+	TLSCertFile            string                 `json:"tls_cert_file"`
+	TLSKeyFile             string                 `json:"tls_key_file"`
+	AllowSelfSigned        bool                   `json:"allow_self_signed"`          // MUST be false in production!
+	AllowPrivateTargets    bool                   `json:"allow_private_targets"`      // SSRF protection: false by default!
+	SessionIdleTimeoutSec  int                    `json:"session_idle_timeout_sec"`   // default 300s
+	MaxSessions            int                    `json:"max_sessions"`               // default 4096
+	PolicyPreset           string                 `json:"policy_preset"`              // default | aggressive | low-entropy | tls
 }
 
-// Server orchestrates all incoming carriers and forwards SCL streams/datagrams to their real destinations.
+// Server orchestrates all incoming carriers and forwards validated SCL streams/datagrams to real destinations.
 type Server struct {
-	Config  ServerConfig
-	Store   *carrier.SessionStore
-	HTTP    *carrier.Sub16KHTTPServer
-	TLS     *carrier.TLSMimicServer
-	UDP     *carrier.UDPCPSServer
-	Logger  *log.Logger
+	Config     ServerConfig
+	DialPolicy DialPolicy
+	Store      *carrier.SessionStore
+	HTTP       *carrier.Sub16KHTTPServer
+	TLS        *carrier.TLSMimicServer
+	UDP        *carrier.UDPCPSServer
+	Logger     *log.Logger
 }
 
 func selectPolicy(preset string) shaper.MorphPolicy {
@@ -60,12 +66,25 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	pol := selectPolicy(cfg.PolicyPreset)
-	srv := &Server{
-		Config: cfg,
-		Logger: logger,
+	idleTimeout := carrier.DefaultSessionIdleTimeout
+	if cfg.SessionIdleTimeoutSec > 0 {
+		idleTimeout = time.Duration(cfg.SessionIdleTimeoutSec) * time.Second
 	}
-	srv.Store = carrier.NewSessionStore(id, pol, func(sess *session.Session) {
+	maxSess := carrier.DefaultMaxSessions
+	if cfg.MaxSessions > 0 {
+		maxSess = cfg.MaxSessions
+	}
+
+	pol := selectPolicy(cfg.PolicyPreset)
+	dp := DefaultDialPolicy()
+	dp.AllowPrivateAndLoopback = cfg.AllowPrivateTargets
+
+	srv := &Server{
+		Config:     cfg,
+		DialPolicy: dp,
+		Logger:     logger,
+	}
+	srv.Store = carrier.NewSessionStoreWithLimits(id, pol, idleTimeout, maxSess, func(sess *session.Session) {
 		srv.handleSession(context.Background(), sess)
 	})
 	return srv, nil
@@ -74,8 +93,9 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
 	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
 	sess.OnDatagram = func(target string, payload []byte) {
-		conn, err := net.DialTimeout("udp", target, 3*time.Second)
+		conn, err := s.DialPolicy.DialContext(ctx, "udp", target)
 		if err != nil {
+			s.Logger.Printf("[mirage-server] UDP dial %s denied/failed: %v", target, err)
 			return
 		}
 		defer conn.Close()
@@ -92,15 +112,16 @@ func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
 		if err != nil {
 			return
 		}
-		go s.proxyOutboundStream(st)
+		go s.proxyOutboundStream(ctx, sess, st)
 	}
 }
 
-func (s *Server) proxyOutboundStream(st *session.Stream) {
+func (s *Server) proxyOutboundStream(ctx context.Context, sess *session.Session, st *session.Stream) {
 	defer st.Close()
-	targetConn, err := net.DialTimeout("tcp", st.Target, 8*time.Second)
+	targetConn, err := s.DialPolicy.DialContext(ctx, "tcp", st.Target)
 	if err != nil {
-		s.Logger.Printf("[mirage-server] dial %s failed: %v", st.Target, err)
+		s.Logger.Printf("[mirage-server] TCP dial %s blocked/failed: %v", st.Target, err)
+		_ = sess.SendStreamOpenError(st.ID, err.Error())
 		return
 	}
 	defer targetConn.Close()
@@ -122,7 +143,8 @@ func (s *Server) proxyOutboundStream(st *session.Stream) {
 	wg.Wait()
 }
 
-// Start launches all configured listeners (Sub16K-HTTP, TLS-Mimic, UDP-CPS) and blocks until ctx is cancelled.
+// Start launches all configured listeners and blocks until ctx is cancelled.
+// Refuses to start TLSListen without a valid cert/key unless AllowSelfSigned is explicitly enabled for dev/test.
 func (s *Server) Start(ctx context.Context) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 3)
@@ -133,7 +155,8 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("listen http %s: %w", s.Config.HTTPListen, err)
 		}
 		s.HTTP = carrier.NewSub16KHTTPServer(s.Store, s.Config.DecoyAddr)
-		s.Logger.Printf("[mirage-server] sub16k-http listening on %s (decoy=%q)", ln.Addr(), s.Config.DecoyAddr)
+		s.Logger.Printf("[mirage-server] sub16k-http listening on %s (decoy=%q, ssrf_block=%v)",
+			ln.Addr(), s.Config.DecoyAddr, !s.DialPolicy.AllowPrivateAndLoopback)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -148,12 +171,15 @@ func (s *Server) Start(ctx context.Context) error {
 		var err error
 		if s.Config.TLSCertFile != "" && s.Config.TLSKeyFile != "" {
 			cert, err = tls.LoadX509KeyPair(s.Config.TLSCertFile, s.Config.TLSKeyFile)
-		} else {
+		} else if s.Config.AllowSelfSigned {
 			host := s.Config.SNIHost
 			if host == "" {
 				host = "cdn.edge-metrics.net"
 			}
+			s.Logger.Printf("[mirage-server] WARNING: using dev self-signed TLS cert for %s (DO NOT USE IN PRODUCTION)", host)
 			cert, err = carrier.GenerateSelfSignedCert(host)
+		} else {
+			return errors.New("mirage/server: tls_listen requires valid tls_cert_file and tls_key_file (self-signed certs are disabled by default because DPI flags them; set allow_self_signed=true only for local testing)")
 		}
 		if err != nil {
 			return fmt.Errorf("tls cert: %w", err)

@@ -123,7 +123,12 @@ func TestMIRAGEv2HardenedAuditAgainstAdversarialTSPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _ = cli.Start(ctx) }()
-	time.Sleep(180 * time.Millisecond)
+	// Wait deterministically for initial PQ handshake to complete (under -race startup may exceed 180ms).
+	hsWait := time.Now().Add(3 * time.Second)
+	for mirageTSPU.Stats().TotalTCPConnections == 0 && time.Now().Before(hsWait) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
 
 	// 2A. Idle Beaconing Audit: wait 1.2s with ZERO streams -> MUST open ZERO new TCP sockets!
 	connsBeforeIdle := mirageTSPU.Stats().TotalTCPConnections

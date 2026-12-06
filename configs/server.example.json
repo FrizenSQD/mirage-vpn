@@ -11,6 +11,8 @@
   "tls_listen": "0.0.0.0:443",
   "h2_listen": "0.0.0.0:8443",
   "udp_listen": "0.0.0.0:443",
+  "admin_listen": "127.0.0.1:9090",
+  "admin_token": "REPLACE_WITH_MIRAGE_KEYGEN_ADMIN_TOKEN",
   "decoy_addr": "127.0.0.1:8081",
   "sni_host": "your-real-domain.example",
   "tls_cert_file": "/etc/letsencrypt/live/your-real-domain.example/fullchain.pem",

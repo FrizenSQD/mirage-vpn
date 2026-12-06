@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"github.com/mirage-vpn/mirage/pkg/carrier"
 	mcrypto "github.com/mirage-vpn/mirage/pkg/crypto"
@@ -16,12 +17,11 @@ import (
 	"github.com/mirage-vpn/mirage/pkg/telemetry"
 )
 
-// ClientConfig configures a MIRAGE v3.1 client daemon with full end-to-end wired features:
+// ClientConfig configures a MIRAGE v3.2 client daemon:
 //   - Per-user revocable credentials (UserIDHex + UserSecret -> 40B personal knock token)
-//   - Live binary ISP threshold calibration (AutoProbeThreshold)
-//   - Collective ASN reporting (ClientASN -> sends FrameASNReport & receives FrameMorphUpdate)
-//   - Proactive ProbeSentinel migration handler (AllowAutoMigrate)
-//   - HTTP/2 over uTLS with byte budget (H2MaxBytesPerConn) & MultiPath relays
+//   - Live binary ISP threshold calibration with per-chunk idle stall detector (AutoProbeThreshold)
+//   - Real-telemetry ASN reporting (ClientASN -> sent ONLY after real traffic exchanges, never fake constants)
+//   - Proactive migration handler (AllowAutoMigrate -> works across MultiPath, TLS-Mimic, HTTP, AND H2!)
 type ClientConfig struct {
 	LocalProxy         string   `json:"local_proxy"`
 	CarrierMode        string   `json:"carrier_mode"` // tls-mimic | h2 | multipath | sub16k-http | udp-cps | split-asym
@@ -35,28 +35,29 @@ type ClientConfig struct {
 	TLSInsecure        bool     `json:"tls_insecure"`
 	UseZapret2         bool     `json:"use_zapret2"`
 	Evade16KB          *bool    `json:"evade_16kb"`
-	AutoProbeThreshold bool     `json:"auto_probe_threshold"` // Runs real binary threshold calibration on connect!
+	AutoProbeThreshold bool     `json:"auto_probe_threshold"`
 	H2MaxBytesPerConn  int64    `json:"h2_max_bytes_per_conn"`
-	ClientASN          uint32   `json:"client_asn"`          // Optional ISP ASN for collective ASNOracle
-	AllowAutoMigrate   bool     `json:"allow_auto_migrate"`  // Automatically switch relays on confirmed ProbeSentinel replay alert
+	ClientASN          uint32   `json:"client_asn"`         // Manually configured provider ASN (e.g. from local GeoIP/script)
+	AllowAutoMigrate   bool     `json:"allow_auto_migrate"` // Apply FrameMigrateHint across MultiPath / HTTP / TLS / H2
 	Workers            int      `json:"workers"`
 	PSK                string   `json:"psk"`
 	X25519Pub          string   `json:"x25519_pub"`
 	MLKEMPub           string   `json:"mlkem_pub"`
-	UserIDHex          string   `json:"user_id_hex,omitempty"`  // Per-user 16-hex ID (required on multi-user servers!)
-	UserSecret         string   `json:"user_secret,omitempty"`  // Per-user base64 32B secret
+	UserIDHex          string   `json:"user_id_hex,omitempty"`
+	UserSecret         string   `json:"user_secret,omitempty"`
 }
 
-// Client manages the MIRAGE PQ session, calibration, ASN reporting, migration handling, and local SOCKS5/HTTP proxy.
+// Client manages the MIRAGE PQ session, calibration, real ASN telemetry, migration handling, and local SOCKS5/HTTP proxy.
 type Client struct {
-	Config       ClientConfig
-	Pub          *mcrypto.PublicBundle
-	Circular     *desync.AutoCircular
-	Session      *session.Session
-	LastProbe    probe.ThresholdResult
-	MultiPath    *carrier.MultiPathClient
-	OnMigrate    func(hint sentinel.MigrateHint)
-	Logger       *log.Logger
+	Config      ClientConfig
+	Pub         *mcrypto.PublicBundle
+	Circular    *desync.AutoCircular
+	Session     *session.Session
+	LastProbe   probe.ThresholdResult
+	ProbeConfig *probe.Config // Optional override for testing
+	MultiPath   *carrier.MultiPathClient
+	OnMigrate   func(hint sentinel.MigrateHint)
+	Logger      *log.Logger
 }
 
 func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
@@ -91,51 +92,74 @@ func (c *Client) evade16KBSetting() bool {
 	return true
 }
 
-func (c *Client) wireSessionHooks(sess *session.Session, mp *carrier.MultiPathClient, stratName string) {
-	// 1. Wire ProbeSentinel early-warning handler (SetOnMigrateHint)!
+type transportMetricsFn func() (okCount, failCount uint64, lastRTTMs int64)
+
+func (c *Client) wireSessionHooks(
+	ctx context.Context,
+	sess *session.Session,
+	stratName string,
+	onMigrateApply func(hint sentinel.MigrateHint),
+	metricsFn transportMetricsFn,
+) {
+	// 1. Wire FrameMigrateHint across ALL TCP carriers (MultiPath, Sub16K-HTTP, TLS-Mimic, AND H2)!
 	sess.SetOnMigrateHint(func(raw []byte) {
 		hint, err := sentinel.UnmarshalMigrateHint(raw)
 		if err != nil {
 			return
 		}
-		c.Logger.Printf("[mirage-client] received ProbeSentinel MigrateHint (threat=%s, replays=%d, backups=%v)",
-			hint.ThreatLevel, hint.ObservedReplays, hint.BackupEndpoints)
-		if c.Config.AllowAutoMigrate && mp != nil && len(hint.BackupEndpoints) > 0 {
-			var next []carrier.RelayEndpoint
-			for i, addr := range hint.BackupEndpoints {
-				host := c.Config.DecoyHost
-				if len(hint.BackupDomains) > 0 {
-					host = hint.BackupDomains[i%len(hint.BackupDomains)]
-				}
-				next = append(next, carrier.RelayEndpoint{Addr: addr, DecoyHost: host})
-			}
-			mp.ReplaceRelays(next)
-			c.Logger.Printf("[mirage-client] proactively migrated MultiPath pool to %v", hint.BackupEndpoints)
+		c.Logger.Printf("[mirage-client] received FrameMigrateHint (reason=%s, threat=%s, backups=%v)",
+			hint.Reason, hint.ThreatLevel, hint.BackupEndpoints)
+		if c.Config.AllowAutoMigrate && onMigrateApply != nil && len(hint.BackupEndpoints) > 0 {
+			onMigrateApply(hint)
 		}
 		if c.OnMigrate != nil {
 			c.OnMigrate(hint)
 		}
 	})
 
-	// 2. If ClientASN is configured, report observed calibration/connection outcome to the server ASNOracle!
-	if c.Config.ClientASN > 0 {
-		rep := telemetry.ASNReport{
-			ASN:               c.Config.ClientASN,
-			StrategyName:      stratName,
-			CarrierMode:       c.Config.CarrierMode,
-			MeasuredDownLimit: c.LastProbe.DownlinkThreshold,
-			MeasuredUpLimit:   c.LastProbe.UplinkThreshold,
-			Success:           true,
-			RTTMs:             50,
-		}
-		if raw, err := rep.Marshal(); err == nil {
-			_ = sess.SendASNReport(raw)
-		}
+	// 2. Real ASN telemetry loop: NEVER reports fake Success=true/RTT=50 on connect!
+	//    Waits until real traffic has occurred (>= 3 real exchanges), then reports ACTUAL success ratio,
+	//    ACTUAL measured RTT, and ACTUAL binary-probed thresholds!
+	if c.Config.ClientASN > 0 && metricsFn != nil {
+		go func() {
+			ticker := time.NewTicker(120 * time.Millisecond)
+			defer ticker.Stop()
+			reported := false
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-sess.Closed():
+					return
+				case <-ticker.C:
+					okCnt, failCnt, rttMs := metricsFn()
+					if okCnt+failCnt < 3 {
+						continue // Wait for genuine observed exchanges!
+					}
+					if reported {
+						return
+					}
+					reported = true
+					rep := telemetry.ASNReport{
+						ASN:               c.Config.ClientASN,
+						StrategyName:      stratName,
+						CarrierMode:       c.Config.CarrierMode,
+						MeasuredDownLimit: c.LastProbe.DownlinkThreshold,
+						MeasuredUpLimit:   c.LastProbe.UplinkThreshold,
+						Success:           okCnt > failCnt,
+						RTTMs:             int(rttMs),
+					}
+					if raw, err := rep.Marshal(); err == nil {
+						_ = sess.SendASNReport(raw)
+					}
+					return
+				}
+			}
+		}()
 	}
 }
 
-// Connect establishes the Post-Quantum session, optionally runs live binary ISP threshold calibration,
-// wires FrameMigrateHint & FrameASNReport, and starts the carrier workers.
+// Connect establishes the Post-Quantum session, runs optional live binary calibration, and starts workers.
 func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 	switch c.Config.CarrierMode {
 	case "h2", "h2-utls":
@@ -152,7 +176,11 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 		}
 		c.Logger.Printf("[mirage-client] negotiated %s over uTLS(%s) (maxBytesPerConn=%d)", proto, c.Config.TLSFingerprint, h2Cli.MaxBytesPerConn)
 		c.Session = sess
-		c.wireSessionHooks(sess, nil, "h2-utls")
+		c.wireSessionHooks(ctx, sess, "h2-utls", func(h sentinel.MigrateHint) {
+			h2Cli.SwitchEndpoint(h.BackupEndpoints[0], h.BackupDomains)
+		}, func() (uint64, uint64, int64) {
+			return h2Cli.SuccessRequests.Load(), h2Cli.FailedRequests.Load(), h2Cli.LastRTTMs.Load()
+		})
 		go h2Cli.Run(ctx, sess, c.Config.Workers)
 		return sess, nil
 
@@ -175,7 +203,17 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			return nil, err
 		}
 		c.Session = sess
-		c.wireSessionHooks(sess, mp, "multipath-cdn")
+		c.wireSessionHooks(ctx, sess, "multipath-cdn", func(h sentinel.MigrateHint) {
+			var next []carrier.RelayEndpoint
+			for i, addr := range h.BackupEndpoints {
+				host := c.Config.DecoyHost
+				if len(h.BackupDomains) > 0 {
+					host = h.BackupDomains[i%len(h.BackupDomains)]
+				}
+				next = append(next, carrier.RelayEndpoint{Addr: addr, DecoyHost: host})
+			}
+			mp.ReplaceRelays(next)
+		}, nil)
 		go mp.Run(ctx, sess, c.Config.Workers)
 		return sess, nil
 
@@ -189,6 +227,7 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			c.Circular,
 		)
 		cli.ClientASN = c.Config.ClientASN
+		cli.ProbeConfig = c.ProbeConfig
 		if c.Config.UseZapret2 {
 			cli.SplitPoints = nil
 		}
@@ -203,7 +242,15 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			return nil, err
 		}
 		c.Session = sess
-		c.wireSessionHooks(sess, nil, "tls-mimic-utls")
+		c.wireSessionHooks(ctx, sess, "tls-mimic-utls", func(h sentinel.MigrateHint) {
+			host := c.Config.DecoyHost
+			if len(h.BackupDomains) > 0 {
+				host = h.BackupDomains[0]
+			}
+			cli.SwitchEndpoint(h.BackupEndpoints[0], host)
+		}, func() (uint64, uint64, int64) {
+			return cli.SuccessRequests.Load(), cli.FailedRequests.Load(), cli.LastRTTMs.Load()
+		})
 		go cli.Run(ctx, sess, c.Config.Workers)
 		return sess, nil
 
@@ -218,7 +265,18 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			return nil, err
 		}
 		c.Session = sess
-		c.wireSessionHooks(sess, nil, "split-asym")
+		c.wireSessionHooks(ctx, sess, "split-asym", func(h sentinel.MigrateHint) {
+			host := c.Config.DecoyHost
+			if len(h.BackupDomains) > 0 {
+				host = h.BackupDomains[0]
+			}
+			cli.Uplink.SwitchEndpoint(h.BackupEndpoints[0], host)
+			cli.Downlink.SwitchEndpoint(h.BackupEndpoints[0], host)
+		}, func() (uint64, uint64, int64) {
+			return cli.Uplink.SuccessRequests.Load() + cli.Downlink.SuccessRequests.Load(),
+				cli.Uplink.FailedRequests.Load() + cli.Downlink.FailedRequests.Load(),
+				cli.Uplink.LastRTTMs.Load()
+		})
 		go cli.Run(ctx, sess, c.Config.Workers/2+1, c.Config.Workers/2+1)
 		return sess, nil
 
@@ -227,7 +285,7 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 		sess, _, err := udpCli.HandshakeAndRun(ctx)
 		if err == nil {
 			c.Session = sess
-			c.wireSessionHooks(sess, nil, "udp-cps")
+			c.wireSessionHooks(ctx, sess, "udp-cps", nil, nil)
 			return sess, nil
 		}
 		c.Circular.ReportUDPBlackhole()
@@ -243,13 +301,22 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			return nil, fErr
 		}
 		c.Session = sess
-		c.wireSessionHooks(sess, nil, "udp-fallback-tcp")
+		c.wireSessionHooks(ctx, sess, "udp-fallback-tcp", func(h sentinel.MigrateHint) {
+			host := c.Config.DecoyHost
+			if len(h.BackupDomains) > 0 {
+				host = h.BackupDomains[0]
+			}
+			httpCli.SwitchEndpoint(h.BackupEndpoints[0], host)
+		}, func() (uint64, uint64, int64) {
+			return httpCli.SuccessRequests.Load(), httpCli.FailedRequests.Load(), httpCli.LastRTTMs.Load()
+		})
 		go httpCli.Run(ctx, sess, c.Config.Workers)
 		return sess, nil
 
 	default: // "sub16k-http" or "auto"
 		httpCli := carrier.NewSub16KHTTPClient(c.Config.ServerAddr, c.Config.DecoyHost, c.Pub, c.Circular)
 		httpCli.ClientASN = c.Config.ClientASN
+		httpCli.ProbeConfig = c.ProbeConfig
 		if c.Config.AutoProbeThreshold {
 			c.LastProbe = httpCli.CalibrateThreshold(ctx)
 			c.Logger.Printf("[mirage-client] live binary threshold probe: %s", c.LastProbe.Summary())
@@ -261,7 +328,15 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 			return nil, err
 		}
 		c.Session = sess
-		c.wireSessionHooks(sess, nil, "sub16k-http")
+		c.wireSessionHooks(ctx, sess, "sub16k-http", func(h sentinel.MigrateHint) {
+			host := c.Config.DecoyHost
+			if len(h.BackupDomains) > 0 {
+				host = h.BackupDomains[0]
+			}
+			httpCli.SwitchEndpoint(h.BackupEndpoints[0], host)
+		}, func() (uint64, uint64, int64) {
+			return httpCli.SuccessRequests.Load(), httpCli.FailedRequests.Load(), httpCli.LastRTTMs.Load()
+		})
 		go httpCli.Run(ctx, sess, c.Config.Workers)
 		return sess, nil
 	}

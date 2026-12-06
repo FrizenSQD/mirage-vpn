@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -230,21 +229,32 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 		keepAlive := strings.EqualFold(req.Header.Get("Connection"), "keep-alive")
 
 		switch reqType {
-		case 'b': // Live active binary threshold calibration probe (downlink or uplink)
+		case 'b': // Stealth live binary threshold calibration (no ?cal=1, no X-Probe-Size, no abcdefghij!)
 			if req.Method == http.MethodGet {
-				reqBytes, _ := strconv.Atoi(req.Header.Get("X-Probe-Size"))
+				// Target byte count is encoded stealthily inside _gid's 2-byte field as (bytes / 16).
+				reqBytes := int(maxDownWire) * 16
 				if reqBytes < 1024 {
 					reqBytes = 4096
 				}
 				if reqBytes > 131072 {
 					reqBytes = 131072
 				}
-				// Low-entropy printable ASCII fill so calibration isolates the byte-threshold blackhole cleanly.
-				fill := bytes.Repeat([]byte("abcdefghij"), reqBytes/10+1)[:reqBytes]
+				// Generate randomized IND-CPA printable ASCII via the session PSK entropy codec
+				// so the wire body is indistinguishable from normal MIRAGE payloads!
+				rawNeeded := (reqBytes * 3) / 4
+				if rawNeeded < 64 {
+					rawNeeded = 64
+				}
+				rawRnd := make([]byte, rawNeeded)
+				_, _ = rand.Read(rawRnd)
+				fill := entropy.NewCodec(s.Store.Identity.PSK).Encode(entropy.ModeBalanced, rawRnd)
+				if len(fill) > reqBytes {
+					fill = fill[:reqBytes]
+				}
 				s.writeHTTP200(conn, fill, false, false)
 			} else {
-				// Uplink probe: client already finished transmitting N bytes; acknowledge cleanly!
-				s.writeHTTP200(conn, []byte(`{"probe":"ok"}`), false, false)
+				// Uplink calibration: normal JSON ack identical to regular uplink requests.
+				s.writeHTTP200(conn, []byte(`{"status":"ok"}`), false, false)
 			}
 			_ = conn.Close()
 			return
@@ -382,24 +392,47 @@ type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
 //     OR strict Sub-16KB ephemeral rotation (Evade16KB=true, either pre-configured or auto-activated by AutoCircular on stall!)
 //   - Typed network error classification via desync.ClassifyNetError (no fragile string matching).
 type Sub16KHTTPClient struct {
+	addrMu           sync.RWMutex
 	ServerAddr       string
 	DecoyHost        string
 	Pub              *mcrypto.PublicBundle
-	TLSConfig        *tls.Config // fallback Go TLS only when CustomDial is nil
-	CustomDial       DialFunc    // browser uTLS dialer (Chrome/Firefox/iOS/Safari)
+	TLSConfig        *tls.Config
+	CustomDial       DialFunc
 	CarrierTag       string
 	SplitPoints      []int
 	Circular         *desync.AutoCircular
-	Sampler          *shaper.CDNTrafficSampler // Heuristic multimodal CDN connection-size sampler (connected to main client!)
-	SafeUplinkBudget int                       // Separate uplink budget discovered by CalibrateThreshold (0 = follow Sampler/Policy)
-	ClientASN        uint32                    // Optional provider ASN passed in handshake metadata for collective ASNOracle
+	Sampler          *shaper.CDNTrafficSampler
+	SafeUplinkBudget int
+	ClientASN        uint32
+	ProbeConfig      *probe.Config // Optional custom probe config (defaults to probe.DefaultConfig())
 
 	evade16KB atomic.Bool
 
-	// Telemetry counters
+	// Real-time transport telemetry (used by real ASNOracle reporting — no fake constants!)
 	CarriersOpened    atomic.Uint64
 	MaxBytesPerSocket atomic.Uint64
 	TotalWireBytes    atomic.Uint64
+	SuccessRequests   atomic.Uint64
+	FailedRequests    atomic.Uint64
+	LastRTTMs         atomic.Int64
+}
+
+// SwitchEndpoint atomically migrates future connections to a backup endpoint/host (for ProbeSentinel migration).
+func (c *Sub16KHTTPClient) SwitchEndpoint(newAddr, newHost string) {
+	c.addrMu.Lock()
+	if newAddr != "" {
+		c.ServerAddr = newAddr
+	}
+	if newHost != "" {
+		c.DecoyHost = newHost
+	}
+	c.addrMu.Unlock()
+}
+
+func (c *Sub16KHTTPClient) currentEndpoint() (string, string) {
+	c.addrMu.RLock()
+	defer c.addrMu.RUnlock()
+	return c.ServerAddr, c.DecoyHost
 }
 
 func NewSub16KHTTPClient(serverAddr, decoyHost string, pub *mcrypto.PublicBundle, circular *desync.AutoCircular) *Sub16KHTTPClient {
@@ -457,12 +490,22 @@ func (c *Sub16KHTTPClient) dial(ctx context.Context, addr string) (net.Conn, err
 	return tlsConn, nil
 }
 
-// CalibrateThreshold runs live directional binary search (pkg/probe.DiscoverThresholds) against the REAL server
-// to measure the provider's actual blackhole limit (downlink & uplink separately), then dynamically configures
-// Keep-Alive vs ephemeral budgets (20% below measured limit) and CDNTrafficSampler — replacing hardcoded 16KB!
+// CalibrateThreshold runs live directional binary search against the real server using per-chunk idle stall
+// detection (so slow mobile links that keep making progress are NEVER mistaken for a DPI blackhole!)
+// and retry resilience against transient drops.
 func (c *Sub16KHTTPClient) CalibrateThreshold(ctx context.Context) probe.ThresholdResult {
-	res := probe.DiscoverThresholds(ctx, probe.DefaultConfig(), func(pCtx context.Context, dir string, sizeBytes int) bool {
-		return c.runCalibrationTrial(pCtx, dir, sizeBytes)
+	cfg := probe.DefaultConfig()
+	if c.ProbeConfig != nil {
+		cfg = *c.ProbeConfig
+	}
+	if cfg.StallTimeout <= 0 {
+		cfg.StallTimeout = 2 * time.Second
+	}
+	if cfg.MaxTrialTime <= 0 {
+		cfg.MaxTrialTime = 15 * time.Second
+	}
+	res := probe.DiscoverThresholds(ctx, cfg, func(pCtx context.Context, dir string, sizeBytes int) bool {
+		return c.runCalibrationTrial(pCtx, dir, sizeBytes, cfg.StallTimeout, cfg.MaxTrialTime)
 	})
 	if res.RecommendKeepAlive {
 		c.SetEvade16KB(false)
@@ -480,14 +523,45 @@ func (c *Sub16KHTTPClient) CalibrateThreshold(ctx context.Context) probe.Thresho
 	return res
 }
 
-func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, sizeBytes int) bool {
-	conn, err := c.dial(ctx, c.ServerAddr)
+// progressDeadlineConn refreshes the socket read/write deadline on EVERY chunk of actual progress.
+// This cleanly separates a slow link (steady bytes trickling in) from a DPI blackhole (0 bytes for > stallTimeout)!
+type progressDeadlineConn struct {
+	net.Conn
+	stallTimeout time.Duration
+	hardDeadline time.Time
+}
+
+func (p *progressDeadlineConn) nextDeadline() time.Time {
+	d := time.Now().Add(p.stallTimeout)
+	if d.After(p.hardDeadline) {
+		return p.hardDeadline
+	}
+	return d
+}
+
+func (p *progressDeadlineConn) Read(b []byte) (int, error) {
+	_ = p.Conn.SetReadDeadline(p.nextDeadline())
+	return p.Conn.Read(b)
+}
+
+func (p *progressDeadlineConn) Write(b []byte) (int, error) {
+	_ = p.Conn.SetWriteDeadline(p.nextDeadline())
+	return p.Conn.Write(b)
+}
+
+func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, sizeBytes int, stallTimeout, maxTrialTime time.Duration) bool {
+	srvAddr, decoyHost := c.currentEndpoint()
+	rawConn, err := c.dial(ctx, srvAddr)
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	// Short deadline detects silent saturation blackholes quickly during binary search.
-	_ = conn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+	defer rawConn.Close()
+
+	conn := &progressDeadlineConn{
+		Conn:         rawConn,
+		stallTimeout: stallTimeout,
+		hardDeadline: time.Now().Add(maxTrialTime),
+	}
 
 	token, err := c.Pub.GenerateKnockToken(c.CarrierTag, time.Now())
 	if err != nil {
@@ -495,45 +569,99 @@ func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, 
 	}
 	var zeroSID [mcrypto.SessionIDSize]byte
 	ga := base64.RawURLEncoding.EncodeToString(token)
-	gid := encodeGID(zeroSID, 'b', entropy.ModeBalanced, 0)
+	// Encode target probe size stealthily inside _gid's 2-byte field (in 16-byte units, up to 1MB!) —
+	// zero telltale ?cal=1 query params, zero X-Probe-Size headers!
+	blocks16 := uint16((sizeBytes + 15) / 16)
+	gid := encodeGID(zeroSID, 'b', entropy.ModeBalanced, blocks16)
+
+	var rnd [3]byte
+	_, _ = rand.Read(rnd[:])
+	uri := fmt.Sprintf("%s?v=4&r=%x", randomPick(decoyURIs), rnd)
 
 	var reqBuf bytes.Buffer
 	if dir == "down" {
-		fmt.Fprintf(&reqBuf, "GET /api/v2/telemetry/events?cal=1 HTTP/1.1\r\n")
-		fmt.Fprintf(&reqBuf, "Host: %s\r\n", c.DecoyHost)
-		fmt.Fprintf(&reqBuf, "X-Probe-Size: %d\r\n", sizeBytes)
+		fmt.Fprintf(&reqBuf, "GET %s HTTP/1.1\r\n", uri)
+		fmt.Fprintf(&reqBuf, "Host: %s\r\n", decoyHost)
+		fmt.Fprintf(&reqBuf, "User-Agent: %s\r\n", randomPick(decoyUserAgents))
+		reqBuf.WriteString("Accept: application/json, text/plain, */*\r\n")
 		fmt.Fprintf(&reqBuf, "Cookie: _ga=%s; _gid=%s\r\n", ga, gid)
 		reqBuf.WriteString("Connection: close\r\n\r\n")
 	} else {
-		payload := bytes.Repeat([]byte("abcdefghij"), sizeBytes/10+1)[:sizeBytes]
-		fmt.Fprintf(&reqBuf, "POST /api/v2/telemetry/events?cal=1 HTTP/1.1\r\n")
-		fmt.Fprintf(&reqBuf, "Host: %s\r\n", c.DecoyHost)
+		// Randomized IND-CPA printable ASCII payload (indistinguishable from normal traffic, never abcdefghij!).
+		rawNeeded := (sizeBytes * 3) / 4
+		if rawNeeded < 64 {
+			rawNeeded = 64
+		}
+		rawRnd := make([]byte, rawNeeded)
+		_, _ = rand.Read(rawRnd)
+		payload := entropy.NewCodec(c.Pub.PSK).Encode(entropy.ModeBalanced, rawRnd)
+		if len(payload) > sizeBytes {
+			payload = payload[:sizeBytes]
+		}
+		fmt.Fprintf(&reqBuf, "POST %s HTTP/1.1\r\n", uri)
+		fmt.Fprintf(&reqBuf, "Host: %s\r\n", decoyHost)
+		fmt.Fprintf(&reqBuf, "User-Agent: %s\r\n", randomPick(decoyUserAgents))
+		reqBuf.WriteString("Accept: application/json, text/plain, */*\r\n")
+		reqBuf.WriteString("Content-Type: application/json\r\n")
 		fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n", len(payload))
 		fmt.Fprintf(&reqBuf, "Cookie: _ga=%s; _gid=%s\r\n", ga, gid)
 		reqBuf.WriteString("Connection: close\r\n\r\n")
 		reqBuf.Write(payload)
 	}
 
-	if _, err := conn.Write(reqBuf.Bytes()); err != nil {
-		return false
+	// Write in 4KB chunks so slow uplink links refresh the progress deadline smoothly!
+	rawReq := reqBuf.Bytes()
+	for off := 0; off < len(rawReq); off += 4096 {
+		end := off + 4096
+		if end > len(rawReq) {
+			end = len(rawReq)
+		}
+		if _, err := conn.Write(rawReq[off:end]); err != nil {
+			return false
+		}
 	}
+
 	method := http.MethodPost
 	if dir == "down" {
 		method = http.MethodGet
+	} else {
+		// On slow uplinks, kernel SO_SNDBUF can buffer tens of KB after Write() returns;
+		// the server cannot send HTTP 200 until that buffered POST body finishes draining.
+		uplinkDrain := stallTimeout * time.Duration(1+(sizeBytes+32767)/32768)
+		if uplinkDrain > maxTrialTime {
+			uplinkDrain = maxTrialTime
+		}
+		conn.stallTimeout = uplinkDrain
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
 	if err != nil || resp.StatusCode != 200 {
 		return false
 	}
 	defer resp.Body.Close()
-	got, err := io.ReadAll(io.LimitReader(resp.Body, 262144))
-	if err != nil {
-		return false
+
+	// Drain response incrementally via progressDeadlineConn so slow downloads succeed while true blackholes time out!
+	buf := make([]byte, 4096)
+	totalRead := 0
+	var tail bytes.Buffer
+	for totalRead < 262144 {
+		n, rErr := resp.Body.Read(buf)
+		if n > 0 {
+			totalRead += n
+			if tail.Len() < 128 {
+				tail.Write(buf[:n])
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return false
+		}
 	}
 	if dir == "down" {
-		return len(got) >= sizeBytes
+		return totalRead >= sizeBytes-64
 	}
-	return bytes.Contains(got, []byte(`"ok"`))
+	return bytes.Contains(tail.Bytes(), []byte(`"ok"`))
 }
 
 // Handshake establishes a 1-RTT Post-Quantum (X25519 + ML-KEM-768) SCL session.
@@ -558,7 +686,8 @@ func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, err
 	hsCodec := entropy.NewCodec(c.Pub.PSK)
 	encodedInit := hsCodec.Encode(entMode, initWire)
 
-	respBody, _, _, err := c.doSingleRequest(ctx, c.ServerAddr, 'h', sid, entMode, 6000, encodedInit)
+	srvAddr, _ := c.currentEndpoint()
+	respBody, _, _, err := c.doSingleRequest(ctx, srvAddr, 'h', sid, entMode, 6000, encodedInit)
 	if err != nil {
 		return nil, fmt.Errorf("handshake HTTP carrier: %w", err)
 	}
@@ -597,6 +726,7 @@ func (c *Sub16KHTTPClient) Run(ctx context.Context, sess *session.Session, worke
 }
 
 type persistentConn struct {
+	addr       string
 	conn       net.Conn
 	br         *bufio.Reader
 	totalBytes int
@@ -745,22 +875,24 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		var respBody []byte
 		var hasMore bool
 		var wireBytes int
+		reqStart := time.Now()
+		srvAddr, _ := c.currentEndpoint()
 		if evade {
 			if keepConn != nil {
 				keepConn.close()
 				keepConn = nil
 			}
-			respBody, hasMore, wireBytes, err = c.doSingleRequest(ctx, c.ServerAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
+			respBody, hasMore, wireBytes, err = c.doSingleRequest(ctx, srvAddr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
 		} else {
 			respBody, hasMore, wireBytes, keepConn, err = c.doKeepAliveRequest(ctx, keepConn, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
 		}
 
 		if err != nil {
+			c.FailedRequests.Add(1)
 			if keepConn != nil {
 				keepConn.close()
 				keepConn = nil
 			}
-			// Typed network error classification (never fragile string matching!).
 			errKind := desync.ClassifyNetError(err)
 			if c.Circular != nil {
 				switch errKind {
@@ -768,7 +900,6 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 					st := c.Circular.ReportRST()
 					sess.UpdatePolicy(st.Policy)
 				case desync.ErrKindTimeout:
-					// Stall detected -> auto-engage strict Sub-16KB evasion!
 					c.evade16KB.Store(true)
 					st := c.Circular.ReportStall(wireBytes)
 					sess.UpdatePolicy(st.Policy)
@@ -778,6 +909,13 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 			moreHint = false
 			continue
 		}
+
+		c.SuccessRequests.Add(1)
+		rtt := time.Since(reqStart).Milliseconds()
+		if rtt < 1 {
+			rtt = 1
+		}
+		c.LastRTTMs.Store(rtt)
 
 		if c.Circular != nil {
 			c.Circular.ReportSuccess()
@@ -843,9 +981,10 @@ func (c *Sub16KHTTPClient) buildHTTPRequest(
 	_, _ = rand.Read(rnd[:])
 	uri := fmt.Sprintf("%s?v=4&r=%x", randomPick(decoyURIs), rnd)
 
+	_, decoyHost := c.currentEndpoint()
 	var reqBuf bytes.Buffer
 	fmt.Fprintf(&reqBuf, "%s %s HTTP/1.1\r\n", method, uri)
-	fmt.Fprintf(&reqBuf, "Host: %s\r\n", c.DecoyHost)
+	fmt.Fprintf(&reqBuf, "Host: %s\r\n", decoyHost)
 	fmt.Fprintf(&reqBuf, "User-Agent: %s\r\n", randomPick(decoyUserAgents))
 	reqBuf.WriteString("Accept: application/json, text/plain, */*\r\n")
 	if len(body) > 0 {
@@ -918,15 +1057,17 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 	body []byte,
 ) (respBody []byte, hasMore bool, sockBytes int, nextPC *persistentConn, err error) {
 	newSocket := false
-	if pc == nil || pc.conn == nil || pc.totalBytes >= keepAliveCap || time.Since(pc.openedAt) > 45*time.Second {
+	srvAddr, _ := c.currentEndpoint()
+	if pc == nil || pc.conn == nil || pc.addr != srvAddr || pc.totalBytes >= keepAliveCap || time.Since(pc.openedAt) > 45*time.Second {
 		if pc != nil {
 			pc.close()
 		}
-		conn, dErr := c.dial(ctx, c.ServerAddr)
+		conn, dErr := c.dial(ctx, srvAddr)
 		if dErr != nil {
 			return nil, false, 0, nil, dErr
 		}
 		pc = &persistentConn{
+			addr:     srvAddr,
 			conn:     conn,
 			br:       bufio.NewReader(conn),
 			openedAt: time.Now(),

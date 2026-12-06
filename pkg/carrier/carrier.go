@@ -42,7 +42,7 @@ type SessionStore struct {
 	byID                 map[[mcrypto.SessionIDSize]byte]*session.Session
 	sessionUser          map[[mcrypto.SessionIDSize]byte][mcrypto.UserIDSize]byte
 	OnNewSession         func(s *session.Session)
-	OnNewSessionWithMeta func(s *session.Session, clientMeta []byte, reporterID string)
+	OnNewSessionWithMeta func(s *session.Session, clientMeta []byte, reporterID string, authenticatedUser bool)
 
 	evictedCount atomic.Uint64
 	stopOnce     sync.Once
@@ -68,6 +68,7 @@ func NewSessionStoreWithLimits(
 	}
 	st := &SessionStore{
 		Identity:      id,
+		Users:         mcrypto.NewUserRegistry(),
 		ReplayCache:   mcrypto.NewReplayCache(),
 		DefaultPolicy: defaultPolicy,
 		IdleTimeout:   idleTimeout,
@@ -118,7 +119,8 @@ func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now
 	return AuthVerdict{}
 }
 
-// PutForUser stores a session, binds it to the authenticated UserID, and notifies server hooks with clientMeta + server-assigned reporterID.
+// PutForUser stores a session, binds it to the authenticated UserID, and notifies server hooks.
+// authenticatedUser=true ONLY in multi-user mode (preventing single-user reconnect quorum bypass!).
 func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]byte, hasUser bool, clientMeta []byte) {
 	if hasUser {
 		st.mu.Lock()
@@ -127,11 +129,11 @@ func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]b
 	}
 	st.Put(s)
 	if st.OnNewSessionWithMeta != nil {
-		reporterID := fmt.Sprintf("sid:%x", s.ID[:8])
+		reporterID := ""
 		if hasUser {
 			reporterID = fmt.Sprintf("uid:%x", uid[:])
 		}
-		go st.OnNewSessionWithMeta(s, clientMeta, reporterID)
+		go st.OnNewSessionWithMeta(s, clientMeta, reporterID, hasUser)
 	}
 }
 

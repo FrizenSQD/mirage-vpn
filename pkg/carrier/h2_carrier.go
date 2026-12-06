@@ -224,12 +224,34 @@ type H2Client struct {
 	MaxReuseRequests uint64 // Rotate H2 connection every N requests
 	MaxBytesPerConn  int64  // Byte budget per H2 connection (e.g. 12500 on 16KB-capped ISPs; 0 = unlimited!)
 
-	mu          sync.Mutex
-	httpClient  *http.Client
-	reqOnPool   uint64
-	bytesOnPool int64
-	PoolRotates atomic.Uint64
-	H2Requests  atomic.Uint64
+	mu              sync.Mutex
+	httpClient      *http.Client
+	reqOnPool       uint64
+	bytesOnPool     int64
+	PoolRotates     atomic.Uint64
+	H2Requests      atomic.Uint64
+	SuccessRequests atomic.Uint64
+	FailedRequests  atomic.Uint64
+	LastRTTMs       atomic.Int64
+}
+
+// SwitchEndpoint hot-swaps the target server address and sharded hostnames for proactive migration.
+func (c *H2Client) SwitchEndpoint(newAddr string, newHosts []string) {
+	c.mu.Lock()
+	if newAddr != "" {
+		c.ServerAddr = newAddr
+	}
+	if len(newHosts) > 0 {
+		c.Sharder = shaper.NewDomainSharder(newHosts, newHosts[0])
+	}
+	if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
+		oldTr.CloseIdleConnections()
+	}
+	c.httpClient = c.newHTTP2Client()
+	c.reqOnPool = 0
+	c.bytesOnPool = 0
+	c.PoolRotates.Add(1)
+	c.mu.Unlock()
 }
 
 func NewH2Client(serverAddr string, decoyHosts []string, fingerprint string, insecureSkip bool, pub *mcrypto.PublicBundle) *H2Client {
@@ -247,14 +269,16 @@ func NewH2Client(serverAddr string, decoyHosts []string, fingerprint string, ins
 
 func (c *H2Client) newHTTP2Client() *http.Client {
 	helloID := ParseUTLSFingerprint(c.Fingerprint)
+	targetAddr := c.ServerAddr
+	sharder := c.Sharder
 	tr := &http2.Transport{
 		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 5 * time.Second}
-			raw, err := d.DialContext(ctx, network, c.ServerAddr)
+			raw, err := d.DialContext(ctx, network, targetAddr)
 			if err != nil {
 				return nil, err
 			}
-			sni := c.Sharder.Pick()
+			sni := sharder.Pick()
 			uConn := utls.UClient(raw, &utls.Config{
 				ServerName:         sni,
 				InsecureSkipVerify: c.InsecureSkip,
@@ -270,6 +294,13 @@ func (c *H2Client) newHTTP2Client() *http.Client {
 		Transport: tr,
 		Timeout:   8 * time.Second,
 	}
+}
+
+func (c *H2Client) pickHost() string {
+	c.mu.Lock()
+	sh := c.Sharder
+	c.mu.Unlock()
+	return sh.Pick()
 }
 
 func (c *H2Client) getClient(estBytes int64) *http.Client {
@@ -311,7 +342,7 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 	}
 	var rnd [3]byte
 	_, _ = rand.Read(rnd[:])
-	host := c.Sharder.Pick()
+	host := c.pickHost()
 	urlStr := fmt.Sprintf("https://%s%s?v=4&r=%x", host, randomPick(decoyURIs), rnd)
 
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
@@ -326,17 +357,26 @@ func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.S
 	}
 	req.Header.Set("Cookie", fmt.Sprintf("_ga=%s; _gid=%s", ga, gid))
 
+	reqStart := time.Now()
 	resp, err := c.getClient(int64(len(body)) + int64(maxDown)/2 + 512).Do(req)
 	if err != nil {
+		c.FailedRequests.Add(1)
 		return nil, false, "", err
 	}
 	defer resp.Body.Close()
 	rBody, err := io.ReadAll(io.LimitReader(resp.Body, 131072))
 	if err != nil {
+		c.FailedRequests.Add(1)
 		return nil, false, resp.Proto, err
 	}
 	c.addPoolBytes(int64(len(body)) + int64(len(rBody)) + 400)
 	c.H2Requests.Add(1)
+	c.SuccessRequests.Add(1)
+	rtt := time.Since(reqStart).Milliseconds()
+	if rtt < 1 {
+		rtt = 1
+	}
+	c.LastRTTMs.Store(rtt)
 	hasMore := strings.HasPrefix(resp.Header.Get("ETag"), `"m-`)
 	return rBody, hasMore, resp.Proto, nil
 }

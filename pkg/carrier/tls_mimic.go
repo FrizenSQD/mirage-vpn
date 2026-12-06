@@ -93,8 +93,12 @@ func NewTLSMimicClient(
 				splitPoints: c.SplitPoints,
 			}
 		}
+		_, currentSNI := c.currentEndpoint()
+		if currentSNI == "" {
+			currentSNI = sni
+		}
 		uCfg := &utls.Config{
-			ServerName:         sni,
+			ServerName:         currentSNI,
 			InsecureSkipVerify: insecureSkipVerify,
 		}
 		uConn := utls.UClient(baseConn, uCfg, helloID)

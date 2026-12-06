@@ -130,6 +130,19 @@ func (ur *UserRegistry) Count() int {
 	return len(ur.users)
 }
 
+// List returns a safe snapshot of all users (without leaking secrets).
+func (ur *UserRegistry) List() []UserRecord {
+	ur.mu.RLock()
+	defer ur.mu.RUnlock()
+	out := make([]UserRecord, 0, len(ur.users))
+	for _, rec := range ur.users {
+		cp := *rec
+		cp.Secret = nil // Never expose raw secrets in list output
+		out = append(out, cp)
+	}
+	return out
+}
+
 func maskUserID(groupPSK, nonce []byte, uid [UserIDSize]byte) [UserIDSize]byte {
 	h := sha3.New256()
 	h.Write([]byte("mirage-v3-uid|"))

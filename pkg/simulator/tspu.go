@@ -35,6 +35,9 @@ type TSPUConfig struct {
 	// 5. Realistic WAN RTT injection (e.g. 60ms = 30ms each way, Russia <-> Europe).
 	SimulatedRTT time.Duration
 
+	// 5b. Slow-link throttling (per-4KB pacing delay WITHOUT blackhole) to test slow mobile links!
+	ThrottlePer4KB time.Duration
+
 	// 6. Capture HTTP POST bodies for cross-request session correlation auditing!
 	CaptureBodiesForAudit bool
 }
@@ -281,6 +284,17 @@ func (t *TSPUSimulator) inspectTCPConn(ctx context.Context, client net.Conn) {
 				chunk := buf[:n]
 				if oneWay > 0 {
 					time.Sleep(oneWay)
+				}
+				if t.Config.ThrottlePer4KB > 0 {
+					delay := time.Duration(int64(t.Config.ThrottlePer4KB) * int64(n) / 4096)
+					if delay < t.Config.ThrottlePer4KB/4 {
+						delay = t.Config.ThrottlePer4KB / 4
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(delay):
+					}
 				}
 				if isClientToServer {
 					streamMu.Lock()

@@ -28,6 +28,8 @@ type ServerConfig struct {
 	TLSListen             string                 `json:"tls_listen"`
 	H2Listen              string                 `json:"h2_listen,omitempty"` // HTTP/2 CDN-compatible listener
 	UDPListen             string                 `json:"udp_listen"`
+	AdminListen           string                 `json:"admin_listen,omitempty"` // Loopback-only runtime Admin API (e.g. "127.0.0.1:9090")
+	AdminToken            string                 `json:"admin_token,omitempty"`  // Bearer token (>=16 chars) for Admin API
 	DecoyAddr             string                 `json:"decoy_addr"`
 	SNIHost               string                 `json:"sni_host"`
 	TLSCertFile           string                 `json:"tls_cert_file"`
@@ -98,15 +100,13 @@ func NewServer(cfg ServerConfig, logger *log.Logger) (*Server, error) {
 	srv.Store = carrier.NewSessionStoreWithLimits(id, pol, idleTimeout, maxSess, func(sess *session.Session) {
 		srv.handleSession(context.Background(), sess)
 	})
-	srv.Store.OnNewSessionWithMeta = func(sess *session.Session, clientMeta []byte, reporterID string) {
-		srv.attachASNHandlers(sess, clientMeta, reporterID)
+	srv.Store.OnNewSessionWithMeta = func(sess *session.Session, clientMeta []byte, reporterID string, authenticatedUser bool) {
+		srv.attachASNHandlers(sess, clientMeta, reporterID, authenticatedUser)
 	}
 	if len(cfg.Users) > 0 {
-		reg := mcrypto.NewUserRegistry()
-		if err := reg.LoadUsers(cfg.Users); err != nil {
+		if err := srv.Store.Users.LoadUsers(cfg.Users); err != nil {
 			return nil, fmt.Errorf("load users: %w", err)
 		}
-		srv.Store.Users = reg
 	}
 	srv.Sentinel = sentinel.New(sentinel.DefaultConfig(cfg.BackupEndpoints, cfg.BackupDomains), func(hint sentinel.MigrateHint) {
 		logger.Printf("[mirage-sentinel] ALERT (%s): %d confirmed replays from %d IPs -> broadcasting FrameMigrateHint!",
@@ -142,7 +142,7 @@ func (s *Server) pushASNRecommendation(sess *session.Session, asn uint32) {
 	}
 }
 
-func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, reporterID string) {
+func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, reporterID string, authenticatedUser bool) {
 	// 1. If the new client declared its provider ASN in handshake metadata and ASNOracle already has
 	//    a quorum-validated recommendation for this ASN, push it immediately via FrameMorphUpdate!
 	if len(clientMeta) > 0 {
@@ -152,8 +152,12 @@ func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, rep
 		}
 	}
 
-	// 2. Accept subsequent FrameASNReport frames using the SERVER-ASSIGNED reporterID (anti-poisoning).
+	// 2. Accept FrameASNReport votes ONLY from authenticated multi-user accounts (uid:<hex>)!
+	//    In single-user mode (authenticatedUser == false), reconnects cannot forge a quorum of distinct voters.
 	sess.SetOnASNReport(func(raw []byte) {
+		if !authenticatedUser || reporterID == "" {
+			return
+		}
 		rep, err := telemetry.UnmarshalASNReport(raw)
 		if err != nil {
 			return
@@ -220,7 +224,13 @@ func (s *Server) proxyOutboundStream(ctx context.Context, sess *session.Session,
 // Refuses to start TLSListen without a valid cert/key unless AllowSelfSigned is explicitly enabled for dev/test.
 func (s *Server) Start(ctx context.Context) error {
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
+
+	if s.Config.AdminListen != "" {
+		if _, err := s.startAdminAPI(ctx); err != nil {
+			return err
+		}
+	}
 
 	if s.Config.HTTPListen != "" {
 		ln, err := net.Listen("tcp", s.Config.HTTPListen)

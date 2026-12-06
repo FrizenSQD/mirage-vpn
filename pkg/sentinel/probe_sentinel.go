@@ -96,6 +96,21 @@ func New(cfg Config, onAlert func(hint MigrateHint)) *ProbeSentinel {
 	}
 }
 
+// Snapshot returns current probe telemetry for the server Admin API (/v1/sentinel).
+type TelemetrySnapshot struct {
+	TotalUnauth400405 int `json:"total_unauth_400_405"`
+	RecentReplays     int `json:"recent_confirmed_replays"`
+}
+
+func (ps *ProbeSentinel) Snapshot() TelemetrySnapshot {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return TelemetrySnapshot{
+		TotalUnauth400405: ps.total400405,
+		RecentReplays:     len(ps.events),
+	}
+}
+
 // RecordProbe ingests an anomaly event. Unauthenticated 400/405 scans are logged for telemetry only;
 // ONLY confirmed in-path ProbeReplayAttack events can trigger automated FrameMigrateHint!
 func (ps *ProbeSentinel) RecordProbe(remoteAddr string, kind ProbeKind, now time.Time) (triggered bool, hint MigrateHint) {

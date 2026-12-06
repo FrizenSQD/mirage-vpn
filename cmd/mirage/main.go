@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,8 +28,8 @@ import (
 
 const banner = `
 ╔══════════════════════════════════════════════════════════════════════════╗
-║   MIRAGE v3 — PQ Anti-TSPU VPN: Tagged Desync, MultiPath & H2/uTLS      ║
-║   X25519+ML-KEM-768 | HeaderProtect | ProbeSentinel | Binary Threshold   ║
+║   MIRAGE v3.2 — PQ Anti-TSPU VPN: Tagged Desync, MultiPath & H2/uTLS    ║
+║   X25519+ML-KEM-768 | HeaderProtect | Runtime Admin | Stall-Safe Probe  ║
 ╚══════════════════════════════════════════════════════════════════════════╝`
 
 func main() {
@@ -50,6 +53,8 @@ func main() {
 		cmdZapret2Gen(os.Args[2:])
 	case "relay":
 		cmdRelay(os.Args[2:])
+	case "admin":
+		cmdAdmin(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(1)
@@ -81,7 +86,15 @@ func printUsage() {
       и сервер (nfqws2 --server с секретной крипто-меткой без подбора autottl).
 
   mirage relay -listen 0.0.0.0:443 -exit EXIT_VPS:443
-      Запуск одноразового «слепого» релея (zero-knowledge entry node для multipath-режима).`)
+      Запуск одноразового «слепого» релея (zero-knowledge entry node для multipath-режима).
+
+  mirage admin [-c server.json] [-addr 127.0.0.1:9090] [-token <bearer>] <list|add|revoke|sentinel|migrate> [flags]
+      Runtime-управление сервером без перезапуска (loopback Admin API):
+        mirage admin -c server.json list
+        mirage admin -c server.json add -label alice
+        mirage admin -c server.json revoke -uid <16-hex>
+        mirage admin -c server.json sentinel
+        mirage admin -c server.json migrate -backups relay2.example:443 -domains cdn2.example`)
 }
 
 func cmdKeygen(args []string) {
@@ -98,12 +111,18 @@ func cmdKeygen(args []string) {
 	}
 	idCfg := id.ExportConfig()
 
+	adminTokRaw := make([]byte, 24)
+	_, _ = rand.Read(adminTokRaw)
+	adminToken := hex.EncodeToString(adminTokRaw)
+
 	evadeDefault := false // Keep-Alive by default for high WAN speed; auto-switches to <16KB upon stall detection!
 	srvCfg := proxy.ServerConfig{
 		Identity:              idCfg,
 		HTTPListen:            "",
 		TLSListen:             "0.0.0.0:443",
 		UDPListen:             "0.0.0.0:443",
+		AdminListen:           "127.0.0.1:9090",
+		AdminToken:            adminToken,
 		DecoyAddr:             "127.0.0.1:8081", // Point to real local nginx/caddy for 100% authentic fallback
 		SNIHost:               *decoyHost,
 		TLSCertFile:           "/etc/letsencrypt/live/your-real-domain.example/fullchain.pem",
@@ -437,5 +456,139 @@ func cmdRelay(args []string) {
 	br := carrier.NewBlindRelay(*exitAddr)
 	if err := br.Serve(ctx, ln); err != nil {
 		log.Fatalf("relay error: %v", err)
+	}
+}
+
+func cmdAdmin(args []string) {
+	fs := flag.NewFlagSet("admin", flag.ExitOnError)
+	cfgPath := fs.String("c", "", "путь к server.json (подхватит admin_listen и admin_token)")
+	addr := fs.String("addr", "", "адрес loopback Admin API (по умолчанию 127.0.0.1:9090 или из -c)")
+	token := fs.String("token", os.Getenv("MIRAGE_ADMIN_TOKEN"), "Bearer-токен Admin API (или MIRAGE_ADMIN_TOKEN / -c)")
+	fs.Usage = func() {
+		fmt.Println(`Использование:
+  mirage admin [-c server.json] [-addr 127.0.0.1:9090] [-token <token>] <subcommand> [flags]
+
+Подкоманды:
+  list                                            Список пользователей и активных сессий
+  add      -label <name>                          Добавить пользователя без перезапуска сервера
+  revoke   -uid <16-hex>                          Мгновенно отозвать пользователя и закрыть его сессии
+  sentinel                                        Снимок телеметрии ProbeSentinel
+  migrate  [-backups a:443,b:443] [-domains d1]   Разослать FrameMigrateHint активным клиентам`)
+	}
+	_ = fs.Parse(args)
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	if *cfgPath != "" {
+		raw, err := os.ReadFile(*cfgPath)
+		if err != nil {
+			log.Fatalf("read server config %s: %v", *cfgPath, err)
+		}
+		var sc proxy.ServerConfig
+		if err := json.Unmarshal(raw, &sc); err != nil {
+			log.Fatalf("parse server config: %v", err)
+		}
+		if *addr == "" && sc.AdminListen != "" {
+			*addr = sc.AdminListen
+		}
+		if *token == "" && sc.AdminToken != "" {
+			*token = sc.AdminToken
+		}
+	}
+	if *addr == "" {
+		*addr = "127.0.0.1:9090"
+	}
+	if *token == "" {
+		log.Fatal("mirage admin: укажите -token <admin_token>, переменную MIRAGE_ADMIN_TOKEN или -c server.json")
+	}
+
+	sub := rest[0]
+	subArgs := rest[1:]
+	method := http.MethodGet
+	path := ""
+	var payload any
+
+	switch sub {
+	case "list":
+		path = "/v1/users"
+	case "sentinel":
+		path = "/v1/sentinel"
+	case "add":
+		sfs := flag.NewFlagSet("admin add", flag.ExitOnError)
+		label := sfs.String("label", "", "имя/метка нового пользователя")
+		_ = sfs.Parse(subArgs)
+		if strings.TrimSpace(*label) == "" {
+			log.Fatal("mirage admin add: укажите -label <name>")
+		}
+		method = http.MethodPost
+		path = "/v1/users/add"
+		payload = map[string]string{"label": strings.TrimSpace(*label)}
+	case "revoke":
+		sfs := flag.NewFlagSet("admin revoke", flag.ExitOnError)
+		uid := sfs.String("uid", "", "16-символьный hex ID пользователя")
+		_ = sfs.Parse(subArgs)
+		if strings.TrimSpace(*uid) == "" {
+			log.Fatal("mirage admin revoke: укажите -uid <16-hex>")
+		}
+		method = http.MethodPost
+		path = "/v1/users/revoke"
+		payload = map[string]string{"id_hex": strings.TrimSpace(*uid)}
+	case "migrate":
+		sfs := flag.NewFlagSet("admin migrate", flag.ExitOnError)
+		backups := sfs.String("backups", "", "резервные адреса через запятую (пусто = из server.json)")
+		domains := sfs.String("domains", "", "резервные домены/SNI через запятую (пусто = из server.json)")
+		_ = sfs.Parse(subArgs)
+		splitCSV := func(s string) []string {
+			var out []string
+			for _, p := range strings.Split(s, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					out = append(out, p)
+				}
+			}
+			return out
+		}
+		method = http.MethodPost
+		path = "/v1/migrate"
+		payload = map[string]any{
+			"backup_endpoints": splitCSV(*backups),
+			"backup_domains":   splitCSV(*domains),
+		}
+	default:
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	var body io.Reader
+	if payload != nil {
+		b, _ := json.Marshal(payload)
+		body = bytes.NewReader(b)
+	}
+	urlStr := "http://" + *addr + path
+	req, err := http.NewRequest(method, urlStr, body)
+	if err != nil {
+		log.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+*token)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	cli := &http.Client{Timeout: 5 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		log.Fatalf("admin request failed (%s): %v", urlStr, err)
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		log.Fatalf("admin API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+	var pretty bytes.Buffer
+	if json.Indent(&pretty, respBytes, "", "  ") == nil {
+		fmt.Println(pretty.String())
+	} else {
+		fmt.Println(string(respBytes))
 	}
 }

@@ -4,49 +4,54 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"time"
 )
 
 // TrialFunc executes a single probe transfer of sizeBytes in a given direction ("down" or "up").
-// Returns true if the full transfer completed cleanly without blackhole/timeout/RST, false if blocked.
+// Implementations MUST use a per-chunk idle stall timeout (not a tiny total timeout) so slow links
+// that keep making forward progress are NEVER misclassified as a DPI blackhole!
 type TrialFunc func(ctx context.Context, direction string, sizeBytes int) bool
 
-// ThresholdResult summarizes the discovered provider DPI blackhole limits for a specific path/SNI/port.
+// ThresholdResult summarizes the discovered provider DPI blackhole limits.
 type ThresholdResult struct {
 	HasDownlinkLimit   bool `json:"has_downlink_limit"`
 	DownlinkThreshold  int  `json:"downlink_threshold"`
-	SafeDownlinkBudget int  `json:"safe_downlink_budget"` // 20% safety margin below measured limit
+	SafeDownlinkBudget int  `json:"safe_downlink_budget"`
 
 	HasUplinkLimit   bool `json:"has_uplink_limit"`
 	UplinkThreshold  int  `json:"uplink_threshold"`
-	SafeUplinkBudget int  `json:"safe_uplink_budget"` // 20% safety margin below measured limit
+	SafeUplinkBudget int  `json:"safe_uplink_budget"`
 
-	Asymmetric         bool `json:"asymmetric"`          // e.g. ISP throttles/drops downlink only, uplink unlimited!
-	RecommendKeepAlive bool `json:"recommend_keepalive"` // True when no blackhole exists up to MaxProbeBytes
+	Asymmetric         bool `json:"asymmetric"`
+	RecommendKeepAlive bool `json:"recommend_keepalive"`
 	ProbesExecuted     int  `json:"probes_executed"`
 }
 
-// Config controls binary search boundaries for active ISP threshold discovery.
+// Config controls binary search boundaries, per-chunk stall detection, and retry resilience.
 type Config struct {
-	MinBytes     int     // Lower bound (default 4096)
-	MaxBytes     int     // Upper bound (default 131072 = 128 KB)
-	Precision    int     // Stop binary search once hi-lo <= Precision (default 2048)
-	SafetyMargin float64 // Fraction subtracted from measured threshold (default 0.20 = 20% below limit!)
+	MinBytes       int           // Lower bound (default 4096)
+	MaxBytes       int           // Upper bound (default 131072 = 128 KB)
+	Precision      int           // Stop binary search once hi-lo <= Precision (default 2048)
+	SafetyMargin   float64       // Fraction subtracted from measured threshold (default 0.20)
+	RetriesPerStep int           // Consecutive failures required before classifying a size as blocked (default 2)
+	StallTimeout   time.Duration // Per-chunk idle silence timeout to distinguish blackhole from slow link (default 2s)
+	MaxTrialTime   time.Duration // Generous total cap per trial so slow 3G/LTE links finish cleanly (default 15s)
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MinBytes:     4096,
-		MaxBytes:     131072,
-		Precision:    2048,
-		SafetyMargin: 0.20,
+		MinBytes:       4096,
+		MaxBytes:       131072,
+		Precision:      2048,
+		SafetyMargin:   0.20,
+		RetriesPerStep: 2,
+		StallTimeout:   2 * time.Second,
+		MaxTrialTime:   15 * time.Second,
 	}
 }
 
-// DiscoverThresholds runs directional binary search ("down" and "up") instead of hardcoding 16 KB.
-// Algorithm:
-//  1. Fast-path probe at MaxBytes (128 KB). If it passes -> ISP has NO sub-128KB blackhole -> enable Keep-Alive!
-//  2. If MaxBytes stalls/drops -> binary search [MinBytes .. MaxBytes] in ~6 probes to pinpoint the exact threshold.
-//  3. Set SafeBudget = floor(threshold * (1 - 0.20)). If uplink has no limit while downlink does, uplink is NOT fragmented!
+// DiscoverThresholds runs directional binary search ("down" and "up") with retry resilience
+// against transient packet loss. A size is classified as blocked ONLY if all RetriesPerStep attempts fail.
 func DiscoverThresholds(ctx context.Context, cfg Config, trial TrialFunc) ThresholdResult {
 	if cfg.MinBytes <= 0 {
 		cfg.MinBytes = 4096
@@ -60,20 +65,31 @@ func DiscoverThresholds(ctx context.Context, cfg Config, trial TrialFunc) Thresh
 	if cfg.SafetyMargin <= 0 || cfg.SafetyMargin >= 0.5 {
 		cfg.SafetyMargin = 0.20
 	}
+	if cfg.RetriesPerStep <= 0 {
+		cfg.RetriesPerStep = 2
+	}
 
 	res := ThresholdResult{}
 
+	// runWithRetry prevents a single transient packet drop from corrupting binary search.
+	runWithRetry := func(dir string, size int) bool {
+		for attempt := 0; attempt < cfg.RetriesPerStep; attempt++ {
+			if ctx.Err() != nil {
+				return false
+			}
+			res.ProbesExecuted++
+			if trial(ctx, dir, size) {
+				return true
+			}
+		}
+		return false
+	}
+
 	searchDir := func(dir string) (hasLimit bool, threshold int, safe int) {
-		// Fast-path check at ceiling: avoids unnecessary probing on clean ISPs.
-		res.ProbesExecuted++
-		if trial(ctx, dir, cfg.MaxBytes) {
+		if runWithRetry(dir, cfg.MaxBytes) {
 			return false, 0, cfg.MaxBytes
 		}
-
-		// Verify lower bound passes.
-		res.ProbesExecuted++
-		if !trial(ctx, dir, cfg.MinBytes) {
-			// Even 4KB failed: use minimum defensive ceiling.
+		if !runWithRetry(dir, cfg.MinBytes) {
 			return true, cfg.MinBytes, int(float64(cfg.MinBytes) * (1.0 - cfg.SafetyMargin))
 		}
 
@@ -84,14 +100,12 @@ func DiscoverThresholds(ctx context.Context, cfg Config, trial TrialFunc) Thresh
 				break
 			}
 			mid := lo + (hi-lo)/2
-			res.ProbesExecuted++
-			if trial(ctx, dir, mid) {
+			if runWithRetry(dir, mid) {
 				lo = mid
 			} else {
 				hi = mid
 			}
 		}
-		// Threshold sits near (lo+hi)/2; use lo as conservative passing bound and subtract 20% safety margin.
 		est := (lo + hi) / 2
 		safeBudget := int(math.Floor(float64(lo) * (1.0 - cfg.SafetyMargin)))
 		if safeBudget < 3072 {

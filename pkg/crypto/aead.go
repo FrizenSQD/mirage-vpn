@@ -87,7 +87,6 @@ type epochCipher struct {
 	sendIV    [ivBaseSize]byte
 	recvIV    [ivBaseSize]byte
 	headerKey []byte
-	sendSeq   uint64
 	recvWin   SlidingWindow
 	keys      *SessionKeys
 }
@@ -101,6 +100,7 @@ type CipherState struct {
 	isClient  bool
 	current   *epochCipher
 	previous  *epochCipher
+	sendSeq   uint64 // ACKs identify sequences across epochs; never reuse an ACK ID.
 }
 
 func newEpochCipher(keys *SessionKeys, isClient bool) (*epochCipher, error) {
@@ -206,8 +206,8 @@ func (cs *CipherState) Ratchet() (uint16, error) {
 func (cs *CipherState) SealPacket(flags byte, plaintext []byte) ([]byte, uint64, error) {
 	cs.mu.Lock()
 	ec := cs.current
-	seq := ec.sendSeq
-	ec.sendSeq++
+	seq := cs.sendSeq
+	cs.sendSeq++
 	epoch := ec.epoch
 	gcm := ec.sendGCM
 	ivBase := ec.sendIV

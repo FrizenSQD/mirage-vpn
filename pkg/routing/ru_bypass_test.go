@@ -39,3 +39,17 @@ func TestShouldBypassDirectRUBanksMarketplacesAndForeignTunnel(t *testing.T) {
 		}
 	}
 }
+
+func TestBypassRequiresAValidHostnameAndLabelBoundary(t *testing.T) {
+	for _, target := range []string{
+		"example.COM.:443", "example.invalid:443", "192.0.2.1:443",
+		"[localhost]:443", "..localhost", "localhost..", "localhost.invalid",
+	} {
+		if ShouldBypassDirect(target) {
+			t.Errorf("invalid or unlisted target %q bypassed VPN", target)
+		}
+	}
+	if !ShouldBypassDirect("LOCALHOST.:443") {
+		t.Error("valid absolute loopback name should remain direct")
+	}
+}

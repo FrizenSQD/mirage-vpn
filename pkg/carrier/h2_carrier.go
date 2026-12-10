@@ -32,8 +32,8 @@ const carrierTagH2 = "h2-utls"
 // Compatible with standard HTTP/2 reverse proxies (Nginx/Caddy/Cloudflare) while serving
 // authentic nginx-like responses (200/404/405) to unauthorized probes and notifying ProbeSentinel.
 type H2Server struct {
-	Store    *SessionStore
-	Sentinel *sentinel.ProbeSentinel
+	Store     *SessionStore
+	Sentinel  *sentinel.ProbeSentinel
 	TLSConfig *tls.Config
 
 	RequestsHandled atomic.Uint64
@@ -62,12 +62,11 @@ func (s *H2Server) Serve(ctx context.Context, rawLn net.Listener) error {
 		TLSConfig:         s.TLSConfig,
 		Protocols:         &protos,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       20 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
-	go func() {
-		<-ctx.Done()
-		_ = srv.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+	defer stop()
 	tlsLn := tls.NewListener(rawLn, s.TLSConfig)
 	err := srv.Serve(tlsLn)
 	if err == http.ErrServerClosed {
@@ -81,18 +80,18 @@ func (s *H2Server) serveDecoyHTTP(w http.ResponseWriter, r *http.Request, probeK
 	if s.Sentinel != nil && probeKind != "" {
 		s.Sentinel.RecordProbe(r.RemoteAddr, probeKind, time.Now())
 	}
-	w.Header().Set("Server", "nginx/1.26.2")
+	w.Header().Set("Server", ServerBanner())
 	w.Header().Set("Content-Type", "text/html")
 	switch {
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:
 		w.WriteHeader(http.StatusMethodNotAllowed)
-		_, _ = w.Write([]byte("<html><head><title>405 Not Allowed</title></head><body><center><h1>405 Not Allowed</h1></center><hr><center>nginx/1.26.2</center></body></html>"))
+		_, _ = w.Write([]byte(nginxErrorPage("405 Not Allowed")))
 	case r.URL.Path == "/" || r.URL.Path == "/index.html":
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("<!DOCTYPE html><html><head><title>Welcome to nginx!</title></head><body><h1>Welcome to nginx!</h1></body></html>"))
 	default:
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.26.2</center></body></html>"))
+		_, _ = w.Write([]byte(nginxErrorPage("404 Not Found")))
 	}
 }
 
@@ -125,14 +124,16 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 131072))
+	r.Body = http.MaxBytesReader(w, r.Body, 131072)
+	body, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	s.RequestsHandled.Add(1)
 
-	w.Header().Set("Server", "nginx/1.26.2")
+	w.Header().Set("Server", ServerBanner())
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 
@@ -155,14 +156,22 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
+		sess.UsePullTransport()
+		if !s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta) {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
+			return
+		}
 		w.Header().Set("Server-Timing", "app;dur=0")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(hsCodec.Encode(entMode, acceptWire))
 
 	case 'd', 'p':
 		sid := MaskSessionID(auth.AuthKey, token, maskedSID)
-		sess := s.Store.Get(sid)
+		sess, denied := s.Store.sessionForAccess(sid, auth)
+		if denied {
+			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
+			return
+		}
 		if sess == nil {
 			// D1: Valid cryptographically authenticated user whose session expired -> signal reauth!
 			var rnd [4]byte
@@ -171,10 +180,6 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("ETag", fmt.Sprintf(`"r-%x"`, rnd))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"reauth"}`))
-			return
-		}
-		if !s.Store.OwnsSession(sid, auth) {
-			s.serveDecoyHTTP(w, r, sentinel.ProbeRevokedUser)
 			return
 		}
 		sess.Touch()
@@ -227,12 +232,12 @@ func (s *H2Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 // framing layer comes from golang.org/x/net/http2 (whose SETTINGS/header order differs from real Chrome).
 // For strict H2-fingerprint resistance, place a real CDN (e.g. Cloudflare) or nginx in front of the server.
 type H2Client struct {
-	ServerAddr       string
-	Sharder          *shaper.DomainSharder
-	Fingerprint      string
-	InsecureSkip     bool
-	Pub              *mcrypto.PublicBundle
-	ClientASN        uint32
+	ServerAddr        string
+	Sharder           *shaper.DomainSharder
+	Fingerprint       string
+	InsecureSkip      bool
+	Pub               *mcrypto.PublicBundle
+	ClientASN         uint32
 	MaxReuseRequests  uint64 // Rotate H2 connection every N requests
 	MaxBytesPerConn   int64  // Byte budget per H2 connection (e.g. 12500 on 16KB-capped ISPs; 0 = unlimited!)
 	MaxPacketsPerConn int    // Packet budget per H2 connection (2026 packet-count DPI defense; 0 = unlimited!)
@@ -245,6 +250,7 @@ type H2Client struct {
 	reqOnPool       uint64
 	bytesOnPool     int64
 	pktsOnPool      int
+	poolGeneration  uint64
 	PoolRotates     atomic.Uint64
 	H2Requests      atomic.Uint64
 	SuccessRequests atomic.Uint64
@@ -261,14 +267,7 @@ func (c *H2Client) SwitchEndpoint(newAddr string, newHosts []string) {
 	if len(newHosts) > 0 {
 		c.Sharder = shaper.NewDomainSharder(newHosts, newHosts[0])
 	}
-	if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
-		oldTr.CloseIdleConnections()
-	}
-	c.httpClient = c.newHTTP2Client()
-	c.reqOnPool = 0
-	c.bytesOnPool = 0
-	c.pktsOnPool = 0
-	c.PoolRotates.Add(1)
+	c.rotatePoolLocked()
 	c.mu.Unlock()
 }
 
@@ -339,31 +338,45 @@ func (c *H2Client) pickHost() string {
 	return sh.Pick()
 }
 
-func (c *H2Client) getClient(estBytes int64) *http.Client {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.reqOnPool++
-	needRotate := (c.MaxReuseRequests > 0 && c.reqOnPool > c.MaxReuseRequests) ||
-		(c.MaxBytesPerConn > 0 && c.bytesOnPool+estBytes > c.MaxBytesPerConn && c.bytesOnPool > 0) ||
-		(c.MaxPacketsPerConn > 0 && c.pktsOnPool >= c.MaxPacketsPerConn)
-	if needRotate {
-		if oldTr, ok := c.httpClient.Transport.(*http2.Transport); ok {
-			oldTr.CloseIdleConnections()
-		}
-		c.httpClient = c.newHTTP2Client()
-		c.reqOnPool = 1
-		c.bytesOnPool = 0
-		c.pktsOnPool = 0
-		c.PoolRotates.Add(1)
-	}
-	return c.httpClient
+func (c *H2Client) rotatePoolLocked() {
+	c.httpClient.CloseIdleConnections()
+	c.httpClient = c.newHTTP2Client()
+	c.reqOnPool, c.bytesOnPool, c.pktsOnPool = 0, 0, 0
+	c.poolGeneration++
+	c.PoolRotates.Add(1)
 }
 
-func (c *H2Client) addPoolBytes(n int64) {
+func estimatedH2Packets(up, down int64) int {
+	return int((up+1399)/1400 + (down+1399)/1400)
+}
+
+// Reserve space before issuing the request so concurrent streams cannot all
+// read an old counter and overshoot a configured cap together.
+func (c *H2Client) reserveRequest(up, down int64) (*http.Client, func(int64, int64)) {
+	estBytes, estPkts := up+down, estimatedH2Packets(up, down)
 	c.mu.Lock()
-	c.bytesOnPool += n
-	c.pktsOnPool += int((n + 1399) / 1400)
+	if c.reqOnPool > 0 && ((c.MaxReuseRequests > 0 && c.reqOnPool >= c.MaxReuseRequests) ||
+		(c.MaxBytesPerConn > 0 && c.bytesOnPool+estBytes > c.MaxBytesPerConn) ||
+		(c.MaxPacketsPerConn > 0 && c.pktsOnPool+estPkts > c.MaxPacketsPerConn)) {
+		c.rotatePoolLocked()
+	}
+	c.reqOnPool++
+	c.bytesOnPool += estBytes
+	c.pktsOnPool += estPkts
+	client, generation := c.httpClient, c.poolGeneration
 	c.mu.Unlock()
+	return client, func(up, down int64) {
+		c.mu.Lock()
+		obsolete := c.poolGeneration != generation
+		if !obsolete && up >= 0 && down >= 0 {
+			c.bytesOnPool += up + down - estBytes
+			c.pktsOnPool += estimatedH2Packets(up, down) - estPkts
+		}
+		c.mu.Unlock()
+		if obsolete {
+			client.CloseIdleConnections()
+		}
+	}
 }
 
 func (c *H2Client) doH2Request(ctx context.Context, reqType byte, sid [mcrypto.SessionIDSize]byte, entMode entropy.Mode, maxDown uint16, body []byte) ([]byte, bool, string, error) {
@@ -408,7 +421,10 @@ func (c *H2Client) doH2RequestFull(ctx context.Context, reqType byte, sid [mcryp
 	req.Header.Set("Cookie", fmt.Sprintf("_ga=%s; _gid=%s", ga, gid))
 
 	reqStart := time.Now()
-	resp, err := c.getClient(int64(len(body)) + int64(maxDown)/2 + 512).Do(req)
+	client, finish := c.reserveRequest(int64(len(body))+400, int64(maxDown)+250)
+	actualUp, actualDown := int64(-1), int64(-1)
+	defer func() { finish(actualUp, actualDown) }()
+	resp, err := client.Do(req)
 	if err != nil {
 		c.FailedRequests.Add(1)
 		return nil, false, "", 0, "", err
@@ -419,7 +435,7 @@ func (c *H2Client) doH2RequestFull(ctx context.Context, reqType byte, sid [mcryp
 		c.FailedRequests.Add(1)
 		return nil, false, resp.Proto, resp.StatusCode, resp.Header.Get("Date"), err
 	}
-	c.addPoolBytes(int64(len(body)) + int64(len(rBody)) + 400)
+	actualUp, actualDown = int64(len(body))+400, int64(len(rBody))+250
 	c.H2Requests.Add(1)
 	etag := resp.Header.Get("ETag")
 	holdMs := parseServerTimingDurMs(resp.Header.Get("Server-Timing"))
@@ -473,6 +489,9 @@ func (c *H2Client) Handshake(ctx context.Context) (*session.Session, string, err
 		pol = shaper.HighThroughputTLS()
 	}
 	sess, err := session.NewSession(sid, keys, true, pol)
+	if err == nil {
+		sess.UsePullTransport()
+	}
 	return sess, proto, err
 }
 
@@ -480,12 +499,23 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 	if concurrency <= 0 {
 		concurrency = 4
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-sess.Closed():
+			cancel()
+		}
+	}()
+	var demand pullDemand
+	var expired sync.Once
 	var wg sync.WaitGroup
 	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			moreHint := false
+			idleBackoff := time.Duration(0)
 			for {
 				select {
 				case <-ctx.Done():
@@ -494,15 +524,19 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 					return
 				default:
 				}
-				if !sess.HasActiveStreams() && !sess.HasPendingOutbound() && !moreHint {
-					if !sess.WaitActivity(ctx, 30*time.Second) {
-						continue
-					}
+				if !sess.HasActiveStreams() && !sess.HasPendingOutbound() {
+					sess.WaitActivity(ctx, 30*time.Second)
+					idleBackoff = 0
+					continue
 				}
 				maxBatch := 16384
 				maxDown := uint16(24000)
-				if c.MaxBytesPerConn > 0 && c.MaxBytesPerConn < 24000 {
-					half := int(c.MaxBytesPerConn / 2)
+				limit := c.MaxBytesPerConn
+				if packets := c.MaxPacketsPerConn; packets > 0 && packets < 40 && (limit == 0 || int64(packets)*1200 < limit) {
+					limit = int64(packets) * 1200
+				}
+				if limit > 0 && limit < 48000 {
+					half := int((limit - 650) / 2)
 					if half < 1500 {
 						half = 1500
 					}
@@ -512,39 +546,41 @@ func (c *H2Client) Run(ctx context.Context, sess *session.Session, concurrency i
 					}
 					maxDown = uint16(half)
 				}
-				batch, err := sess.PopOutboundBatch(ctx, maxBatch, 15*time.Millisecond)
+				batch, err := sess.PopOutboundBatch(ctx, maxBatch, demand.wait(id, idleBackoff))
 				if err != nil {
 					return
 				}
-				if len(batch) == 0 && id > 0 && !moreHint {
-					continue
-				}
-				if len(batch) == 0 && !sess.HasActiveStreams() {
+				busy := demand.active()
+				if len(batch) == 0 && (!sess.HasActiveStreams() || (id > 0 && !busy)) {
 					continue
 				}
 				reqType := byte('d')
 				var reqBody []byte
 				if len(batch) > 0 {
 					reqBody = sess.Codec().Encode(entropy.ModeRaw, PackBatch(batch))
-				} else {
+				} else if !busy {
 					reqType = 'p'
 				}
 				respBody, hasMore, _, rErr := c.doH2Request(ctx, reqType, sess.ID, entropy.ModeRaw, maxDown, reqBody)
 				if errors.Is(rErr, ErrSessionExpired) {
-					if c.OnSessionExpired != nil {
-						go c.OnSessionExpired(sess)
-					}
+					expired.Do(func() {
+						cancel()
+						if c.OnSessionExpired != nil {
+							go c.OnSessionExpired(sess)
+						}
+					})
 					return
 				}
 				if rErr != nil {
-					moreHint = false
-					time.Sleep(40 * time.Millisecond)
+					demand.pause(ctx)
 					continue
 				}
-				moreHint = hasMore
+				demand.observe(hasMore)
+				idleBackoff = nextPullBackoff(idleBackoff, hasMore || len(batch) > 0)
 				if len(respBody) > 0 && !bytes.HasPrefix(respBody, []byte(`{"status":`)) {
 					if packed, decErr := sess.Codec().Decode(entropy.ModeRaw, respBody); decErr == nil {
 						if pkts, uErr := UnpackBatch(packed); uErr == nil {
+							idleBackoff = 0
 							for _, pkt := range pkts {
 								_ = sess.IngestWirePacket(pkt)
 							}

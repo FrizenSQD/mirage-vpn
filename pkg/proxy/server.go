@@ -37,6 +37,7 @@ type ServerConfig struct {
 	SNIHost               string                 `json:"sni_host"`
 	TLSCertFile           string                 `json:"tls_cert_file"`
 	TLSKeyFile            string                 `json:"tls_key_file"`
+	ServerBanner          string                 `json:"server_banner,omitempty"` // HTTP Server header shown to probes; mirror the real nginx on this IP (default "nginx")
 	AllowSelfSigned       bool                   `json:"allow_self_signed"`
 	AllowPrivateTargets   bool                   `json:"allow_private_targets"`
 	SessionIdleTimeoutSec int                    `json:"session_idle_timeout_sec"`
@@ -186,6 +187,15 @@ func (s *Server) attachASNHandlers(sess *session.Session, clientMeta []byte, rep
 }
 
 func (s *Server) handleSession(ctx context.Context, sess *session.Session) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-sess.Closed():
+			cancel()
+		}
+	}()
 	s.Logger.Printf("[mirage-server] new PQ-hybrid session %x established", sess.ID[:4])
 	sess.SetOnDatagram(func(target string, payload []byte) {
 		dataCopy := append([]byte(nil), payload...)
@@ -230,19 +240,29 @@ func (s *Server) proxyOutboundStream(ctx context.Context, sess *session.Session,
 		return
 	}
 	defer targetConn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = targetConn.Close() })
+	defer stop()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(targetConn, st)
-		if tc, ok := targetConn.(*net.TCPConn); ok {
+		if _, err := io.Copy(targetConn, st); err != nil {
+			_ = targetConn.Close()
+			_ = st.Close()
+			return
+		}
+		if tc, ok := targetConn.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(st, targetConn)
+		if _, err := io.Copy(st, targetConn); err != nil {
+			_ = targetConn.Close()
+			_ = st.Close()
+			return
+		}
 		_ = st.CloseWrite()
 	}()
 	wg.Wait()
@@ -251,8 +271,12 @@ func (s *Server) proxyOutboundStream(ctx context.Context, sess *session.Session,
 // Start launches all configured listeners and blocks until ctx is cancelled.
 // Refuses to start TLSListen without a valid cert/key unless AllowSelfSigned is explicitly enabled for dev/test.
 func (s *Server) Start(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	errCh := make(chan error, 4)
+	var certReloader *carrier.CertReloader
+	carrier.SetServerBanner(s.Config.ServerBanner)
 
 	if s.Config.AdminListen != "" {
 		if _, err := s.startAdminAPI(ctx); err != nil {
@@ -278,11 +302,25 @@ func (s *Server) Start(ctx context.Context) error {
 		}()
 	}
 
+	if s.Config.TLSListen != "" || s.Config.H2Listen != "" {
+		if s.Config.TLSCertFile != "" && s.Config.TLSKeyFile != "" {
+			rl, err := carrier.NewCertReloader(s.Config.TLSCertFile, s.Config.TLSKeyFile, s.Logger.Printf)
+			if err != nil {
+				return fmt.Errorf("tls cert: %w", err)
+			}
+			certReloader = rl
+			if leaf := rl.Current().Leaf; leaf != nil {
+				s.Logger.Printf("[mirage-server] TLS certificate CN=%s notAfter=%s (hot-reload on renewal enabled)",
+					leaf.Subject.CommonName, leaf.NotAfter.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+
 	if s.Config.TLSListen != "" {
 		var cert tls.Certificate
 		var err error
-		if s.Config.TLSCertFile != "" && s.Config.TLSKeyFile != "" {
-			cert, err = tls.LoadX509KeyPair(s.Config.TLSCertFile, s.Config.TLSKeyFile)
+		if certReloader != nil {
+			cert = *certReloader.Current()
 		} else if s.Config.AllowSelfSigned {
 			host := s.Config.SNIHost
 			if host == "" {
@@ -301,6 +339,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("listen tls %s: %w", s.Config.TLSListen, err)
 		}
 		s.TLS = carrier.NewTLSMimicServer(s.Store, s.Config.DecoyAddr, cert)
+		carrier.UseCertReloader(s.TLS.TLSConfig, certReloader)
 		s.TLS.Inner.Sentinel = s.Sentinel
 		s.Logger.Printf("[mirage-server] tls-mimic listening on %s", ln.Addr())
 		wg.Add(1)
@@ -315,8 +354,8 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.Config.H2Listen != "" {
 		var cert tls.Certificate
 		var err error
-		if s.Config.TLSCertFile != "" && s.Config.TLSKeyFile != "" {
-			cert, err = tls.LoadX509KeyPair(s.Config.TLSCertFile, s.Config.TLSKeyFile)
+		if certReloader != nil {
+			cert = *certReloader.Current()
 		} else if s.Config.AllowSelfSigned {
 			host := s.Config.SNIHost
 			if host == "" {
@@ -334,6 +373,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("listen h2 %s: %w", s.Config.H2Listen, err)
 		}
 		s.H2 = carrier.NewH2Server(s.Store, cert, s.Sentinel)
+		carrier.UseCertReloader(s.H2.TLSConfig, certReloader)
 		s.Logger.Printf("[mirage-server] h2-utls (HTTP/2 CDN-compatible) listening on %s", ln.Addr())
 		wg.Add(1)
 		go func() {

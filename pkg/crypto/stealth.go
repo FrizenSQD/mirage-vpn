@@ -20,7 +20,8 @@ const (
 	stealthBucketSec     = 60
 	stealthWindowBuckets = 5 // ±5 minutes clock skew tolerance (±300s)
 	replayCacheTTL       = 11 * time.Minute
-	replayCacheLimit     = 65536
+	// replayCacheGenLimit caps one generation of the replay cache (two generations are kept).
+	replayCacheGenLimit = 262144
 
 	// UDPRouteSize = 12B CSPRNG salt + 16B masked SessionID (unlinkable across packets).
 	UDPRouteSize = 12 + SessionIDSize
@@ -29,40 +30,65 @@ const (
 var ErrInvalidPSK = errors.New("mirage/crypto: PSK must be at least 16 bytes")
 
 // ReplayCache stores recently seen stealth nonces to defeat active replay probes.
+//
+// It uses two generations instead of one big map: every replayCacheTTL the current generation
+// becomes the previous one and the oldest is dropped, so a nonce is remembered for at least
+// replayCacheTTL (longer than the token validity window). Under extreme load a full generation
+// rotates early, dropping only the OLDEST generation - never the whole cache (v4.0 wiped all
+// entries at 65536, briefly re-opening the replay window for every captured token).
 type ReplayCache struct {
-	mu      sync.Mutex
-	entries map[[stealthNonceSize]byte]time.Time
-	lastGC  time.Time
+	mu             sync.Mutex
+	cur, prev      map[[stealthNonceSize]byte]struct{}
+	rotatedAt      time.Time
+	genLimit       int
+	EarlyRotations uint64
 }
 
 func NewReplayCache() *ReplayCache {
+	return newReplayCacheWithLimit(replayCacheGenLimit)
+}
+
+func newReplayCacheWithLimit(limit int) *ReplayCache {
 	return &ReplayCache{
-		entries: make(map[[stealthNonceSize]byte]time.Time, 1024),
-		lastGC:  time.Now(),
+		cur:      make(map[[stealthNonceSize]byte]struct{}, 1024),
+		prev:     make(map[[stealthNonceSize]byte]struct{}),
+		genLimit: limit,
 	}
+}
+
+func (rc *ReplayCache) rotateLocked(now time.Time) {
+	rc.prev = rc.cur
+	rc.cur = make(map[[stealthNonceSize]byte]struct{}, 1024)
+	rc.rotatedAt = now
 }
 
 func (rc *ReplayCache) CheckAndAdd(nonce [stealthNonceSize]byte, now time.Time) bool {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
-	if now.Sub(rc.lastGC) > 15*time.Second || len(rc.entries) >= replayCacheLimit {
-		cutoff := now.Add(-replayCacheTTL)
-		for k, ts := range rc.entries {
-			if ts.Before(cutoff) {
-				delete(rc.entries, k)
-			}
-		}
-		if len(rc.entries) >= replayCacheLimit {
-			rc.entries = make(map[[stealthNonceSize]byte]time.Time, 1024)
-		}
-		rc.lastGC = now
+	switch age := now.Sub(rc.rotatedAt); {
+	case rc.rotatedAt.IsZero():
+		rc.rotatedAt = now
+	case age >= 2*replayCacheTTL:
+		// Both generations are older than the token validity window.
+		rc.rotateLocked(now)
+		rc.prev = make(map[[stealthNonceSize]byte]struct{})
+	case age >= replayCacheTTL || age < -replayCacheTTL:
+		// Normal rotation (or the wall clock jumped backwards by more than one window).
+		rc.rotateLocked(now)
 	}
 
-	if ts, exists := rc.entries[nonce]; exists && now.Sub(ts) < replayCacheTTL {
+	if _, seen := rc.cur[nonce]; seen {
 		return false
 	}
-	rc.entries[nonce] = now
+	if _, seen := rc.prev[nonce]; seen {
+		return false
+	}
+	if len(rc.cur) >= rc.genLimit {
+		rc.rotateLocked(now)
+		rc.EarlyRotations++
+	}
+	rc.cur[nonce] = struct{}{}
 	return true
 }
 

@@ -59,10 +59,8 @@ func (p *LocalProxy) SwapSession(newSess *session.Session) {
 }
 
 func (p *LocalProxy) Serve(ctx context.Context, ln net.Listener) error {
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -79,6 +77,8 @@ func (p *LocalProxy) Serve(ctx context.Context, ln net.Listener) error {
 
 func (p *LocalProxy) handleClient(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	br := bufio.NewReader(conn)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -128,6 +128,10 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.
 			return
 		}
 		host = string(dom)
+		if !isValidSOCKSDomain(host) {
+			_, _ = conn.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
 	case 0x04: // IPv6
 		ip := make([]byte, 16)
 		if _, err := io.ReadFull(br, ip); err != nil {
@@ -312,6 +316,9 @@ func parseSOCKS5UDPPacket(b []byte) (target string, payload []byte, err error) {
 			return "", nil, errors.New("short domain udp packet")
 		}
 		host = string(b[off : off+dlen])
+		if !isValidSOCKSDomain(host) {
+			return "", nil, errors.New("invalid socks5 udp domain")
+		}
 		off += dlen
 	case 0x04: // IPv6
 		if len(b) < off+18 {
@@ -325,6 +332,24 @@ func parseSOCKS5UDPPacket(b []byte) (target string, payload []byte, err error) {
 	port := binary.BigEndian.Uint16(b[off : off+2])
 	off += 2
 	return net.JoinHostPort(host, strconv.Itoa(int(port))), b[off:], nil
+}
+
+// isValidSOCKSDomain accepts only LDH hostnames (plus '_'), rejecting brackets, colons, NUL,
+// whitespace and other bytes that would make the target string ambiguous downstream
+// (e.g. "[x]" being re-parsed as a different host by net.SplitHostPort). Found by fuzzing.
+func isValidSOCKSDomain(h string) bool {
+	if len(h) == 0 || len(h) > 253 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '.', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func buildSOCKS5UDPPacket(target string, payload []byte) ([]byte, error) {
@@ -429,12 +454,20 @@ func pipeBiDir(conn net.Conn, br *bufio.Reader, st *session.Stream) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(st, br)
+		if _, err := io.Copy(st, br); err != nil {
+			_ = st.Close()
+			_ = conn.Close()
+			return
+		}
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, st)
+		if _, err := io.Copy(conn, st); err != nil {
+			_ = conn.Close()
+			_ = st.Close()
+			return
+		}
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

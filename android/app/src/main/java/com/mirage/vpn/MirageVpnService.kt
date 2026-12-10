@@ -111,12 +111,20 @@ class MirageVpnService : VpnService() {
                 stopTunnelInternal()
 
                 val builder = Builder()
-                    .setSession("MIRAGE v4.0")
+                    .setSession("MIRAGE v4.1")
                     .setMtu(1500)
                     .addAddress("10.19.0.2", 30)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("1.1.1.1")
                     .addDnsServer("8.8.8.8")
+
+                // IPv6 leak protection: capture ALL IPv6 into the TUN as well. The Go core answers
+                // AAAA queries with empty results and drops IPv6 flows, so apps use IPv4 via MIRAGE
+                // instead of silently leaking over the operator's native IPv6 path.
+                runCatching {
+                    builder.addAddress("fd19:6d69:7261::2", 126)
+                    builder.addRoute("::", 0)
+                }.onFailure { Log.w(TAG, "IPv6 capture unavailable on this device: ${it.message}") }
 
                 // Exclude our own app so Go sockets dial the physical mobile/Wi-Fi network directly!
                 runCatching { builder.addDisallowedApplication(packageName) }

@@ -244,8 +244,10 @@ func (m *MultiPathClient) workerLoop(ctx context.Context, sess *session.Session,
 			}
 		}
 
-		ep := m.pickRelay()
-		if ep == nil {
+		m.mu.RLock()
+		haveRelays := len(m.relays) > 0
+		m.mu.RUnlock()
+		if !haveRelays {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
@@ -301,7 +303,12 @@ func (m *MultiPathClient) workerLoop(ctx context.Context, sess *session.Session,
 			maxDownWire = 32000
 		}
 
-		// Use a per-relay client sharing the same host/decoy sharding!
+		// Pick after the potentially blocking queue wait so a request that
+		// wakes up after migration is not pinned to the old relay.
+		ep := m.pickRelay()
+		if ep == nil {
+			continue
+		}
 		cli := NewSub16KHTTPClient(ep.Addr, ep.DecoyHost, m.Pub, nil)
 		respBody, hasMore, _, reqErr := cli.doSingleRequest(ctx, ep.Addr, reqType, sess.ID, entMode, uint16(maxDownWire), reqBody)
 		if errors.Is(reqErr, ErrSessionExpired) {

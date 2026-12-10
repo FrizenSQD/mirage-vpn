@@ -105,8 +105,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private fun saveLinkSecure(raw: String) {
+        prefs().edit().putString(KEY_LINK, SecureStore.encrypt(raw)).apply()
+    }
+
     private fun restoreSavedProfile() {
-        val savedLink = prefs().getString(KEY_LINK, "").orEmpty()
+        val stored = prefs().getString(KEY_LINK, "").orEmpty()
+        val savedLink = SecureStore.decrypt(stored)
+        // Migrate legacy plaintext links (v4.0.0) to Keystore-encrypted storage.
+        if (savedLink.isNotBlank() && !SecureStore.isEncrypted(stored)) {
+            saveLinkSecure(savedLink)
+        }
         val savedMode = prefs().getString(KEY_MODE, "tls-mimic").orEmpty()
         val savedBypassRu = prefs().getBoolean(KEY_BYPASS_RU, true)
         if (savedLink.isNotBlank()) {
@@ -142,8 +151,8 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Сначала вставьте ссылку mirage://v1/...", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
+                saveLinkSecure(rawLink)
                 prefs().edit()
-                    .putString(KEY_LINK, rawLink)
                     .putString(KEY_MODE, selectedMode())
                     .apply()
 
@@ -205,7 +214,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveAndParseLink(raw: String) {
-        prefs().edit().putString(KEY_LINK, raw).apply()
+        saveLinkSecure(raw)
         parseAndPreviewLink(raw, showToast = true)
     }
 

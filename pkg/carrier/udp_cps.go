@@ -2,11 +2,13 @@ package carrier
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"net"
 	"strings"
 	"sync"
@@ -24,7 +26,48 @@ const (
 	udpTypeAccept      = 0xA2
 	udpTypeData        = 0xA3
 	udpHeaderBucketSec = 60
+
+	// v4.1 per-session Connection IDs (replaces the public-key-derived masked SessionID route):
+	// the CID key is derived from the session's own PQ handshake keys, so other subscribers
+	// (who all know the server public key) can NOT unmask or link other users' UDP packets.
+	udpCIDSize         = 8
+	udpCIDPktsPerEpoch = 16 // CID rotates every 16 client packets
+	udpCIDBehind       = 8  // epochs kept for late/reordered packets
+	udpCIDAhead        = 64 // epochs pre-registered ahead (tolerates ~1000 consecutive lost packets)
 )
+
+// newSHA3_256 adapts crypto/sha3 to the hash.Hash constructor expected by crypto/hmac.
+func newSHA3_256() hash.Hash { return sha3.New256() }
+
+// udpRouteKey derives a per-session secret CID key known only to this client and the server.
+func udpRouteKey(keys *mcrypto.SessionKeys) []byte {
+	m := hmac.New(newSHA3_256, keys.HeaderKey)
+	m.Write([]byte("mirage-v4.1-udp-cid|"))
+	m.Write(keys.C2SKey)
+	return m.Sum(nil)
+}
+
+// udpCID returns the 8-byte connection ID for a given CID epoch.
+func udpCID(routeKey []byte, epoch uint64) [udpCIDSize]byte {
+	m := hmac.New(newSHA3_256, routeKey)
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], epoch)
+	m.Write(b[:])
+	var out [udpCIDSize]byte
+	copy(out[:], m.Sum(nil))
+	return out
+}
+
+type udpCIDState struct {
+	sess     *session.Session
+	routeKey []byte
+	lo, hi   uint64 // registered epochs [lo, hi)
+}
+
+type udpCIDEntry struct {
+	st    *udpCIDState
+	epoch uint64
+}
 
 // BuildCPSDecoys generates AmneziaWG 2.0-style Custom Protocol Signature (I1-I3) decoy UDP packets:
 //   - I1: Valid QUIC v1 Initial Long Header structure (~1200 bytes)
@@ -143,19 +186,59 @@ func unwrapUDPPacket(psk []byte, raw []byte, now time.Time) (pktType byte, paylo
 
 // UDPCPSServer listens on UDP, silently dropping all unauthorized probes (0-byte response),
 // and routes data packets via randomized per-packet masked SessionID tags (zero cleartext SessionID on wire!).
+type udpPeer struct {
+	session *session.Session
+	addr    *net.UDPAddr
+}
+
 type UDPCPSServer struct {
 	Store            *SessionStore
 	SilentDropsCount atomic.Uint64
 	PacketsHandled   atomic.Uint64
 
 	peerMu sync.RWMutex
-	peers  map[[mcrypto.SessionIDSize]byte]*net.UDPAddr
+	peers  map[[mcrypto.SessionIDSize]byte]udpPeer
+
+	cidMu sync.Mutex
+	cids  map[[udpCIDSize]byte]udpCIDEntry
 }
 
 func NewUDPCPSServer(store *SessionStore) *UDPCPSServer {
 	return &UDPCPSServer{
 		Store: store,
-		peers: make(map[[mcrypto.SessionIDSize]byte]*net.UDPAddr),
+		peers: make(map[[mcrypto.SessionIDSize]byte]udpPeer),
+		cids:  make(map[[udpCIDSize]byte]udpCIDEntry),
+	}
+}
+
+// registerCIDsLocked extends the registered CID window of st up to newHi and trims below newLo.
+func (s *UDPCPSServer) registerCIDsLocked(st *udpCIDState, newLo, newHi uint64) {
+	for e := st.lo; e < newLo && e < st.hi; e++ {
+		delete(s.cids, udpCID(st.routeKey, e))
+	}
+	start := st.hi
+	if start < newLo {
+		start = newLo
+	}
+	for e := start; e < newHi; e++ {
+		s.cids[udpCID(st.routeKey, e)] = udpCIDEntry{st: st, epoch: e}
+	}
+	if newLo > st.lo {
+		st.lo = newLo
+	}
+	if newHi > st.hi {
+		st.hi = newHi
+	}
+}
+
+func (s *UDPCPSServer) dropCIDs(st *udpCIDState) {
+	s.cidMu.Lock()
+	defer s.cidMu.Unlock()
+	for e := st.lo; e < st.hi; e++ {
+		cid := udpCID(st.routeKey, e)
+		if ent, ok := s.cids[cid]; ok && ent.st == st {
+			delete(s.cids, cid)
+		}
 	}
 }
 
@@ -209,41 +292,63 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 			if sErr != nil {
 				continue
 			}
-			s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
+			st := &udpCIDState{sess: sess, routeKey: udpRouteKey(keys)}
+			if !s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta) {
+				s.SilentDropsCount.Add(1)
+				continue
+			}
 			s.peerMu.Lock()
-			s.peers[sid] = remote
+			s.peers[sid] = udpPeer{session: sess, addr: remote}
 			s.peerMu.Unlock()
+			s.cidMu.Lock()
+			s.registerCIDsLocked(st, 0, udpCIDAhead)
+			s.cidMu.Unlock()
 
 			resp := wrapUDPPacket(outerKey, udpTypeAccept, acceptWire)
 			_, _ = conn.WriteToUDP(resp, remote)
 
-			go s.pumpDownlink(ctx, conn, sess, outerKey)
+			go s.pumpDownlink(ctx, conn, sess, outerKey, st)
 
 		case udpTypeData:
-			if len(payload) < mcrypto.UDPRouteSize+mcrypto.WireOverhead {
+			if len(payload) < udpCIDSize+mcrypto.WireOverhead {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			sid, rErr := mcrypto.UnmaskUDPSessionRoute(outerKey, payload[:mcrypto.UDPRouteSize])
-			if rErr != nil {
+			var cid [udpCIDSize]byte
+			copy(cid[:], payload[:udpCIDSize])
+			s.cidMu.Lock()
+			ent, found := s.cids[cid]
+			s.cidMu.Unlock()
+			if !found {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			sess := s.Store.Get(sid)
-			if sess == nil {
+			sess := ent.st.sess
+			if s.Store.Get(sess.ID) != sess {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
-			// SECURITY (D3): NEVER update the downlink peer address before AEAD + anti-replay verification!
-			// A replayed or spoofed UDP packet from an attacker's IP must NOT hijack or sever the victim's session!
-			accepted, isReplay, iErr := sess.IngestWirePacketDetailed(payload[mcrypto.UDPRouteSize:])
+			// SECURITY (D3): NEVER update the downlink peer address (or CID window) before AEAD + anti-replay
+			// verification! A replayed or spoofed UDP packet must NOT hijack or sever the victim's session.
+			accepted, isReplay, iErr := sess.IngestWirePacketDetailed(payload[udpCIDSize:])
 			if iErr != nil || !accepted || isReplay {
 				s.SilentDropsCount.Add(1)
 				continue
 			}
 			s.peerMu.Lock()
-			s.peers[sid] = remote
+			if s.peers[sess.ID].session == sess {
+				s.peers[sess.ID] = udpPeer{session: sess, addr: remote}
+			}
 			s.peerMu.Unlock()
+			s.cidMu.Lock()
+			if ent.epoch+udpCIDAhead > ent.st.hi || ent.epoch > ent.st.lo+udpCIDBehind {
+				newLo := ent.st.lo
+				if ent.epoch > udpCIDBehind && ent.epoch-udpCIDBehind > newLo {
+					newLo = ent.epoch - udpCIDBehind
+				}
+				s.registerCIDsLocked(ent.st, newLo, ent.epoch+udpCIDAhead)
+			}
+			s.cidMu.Unlock()
 		}
 	}
 }
@@ -252,14 +357,17 @@ func (s *UDPCPSServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 func (s *UDPCPSServer) PeerAddr(sid [mcrypto.SessionIDSize]byte) *net.UDPAddr {
 	s.peerMu.RLock()
 	defer s.peerMu.RUnlock()
-	return s.peers[sid]
+	return s.peers[sid].addr
 }
 
-func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess *session.Session, outerKey []byte) {
+func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess *session.Session, outerKey []byte, st *udpCIDState) {
 	defer func() {
 		s.peerMu.Lock()
-		delete(s.peers, sess.ID)
+		if s.peers[sess.ID].session == sess {
+			delete(s.peers, sess.ID)
+		}
 		s.peerMu.Unlock()
+		s.dropCIDs(st)
 	}()
 	for {
 		batch, err := sess.PopOutboundBatch(ctx, 1200, 100*time.Millisecond)
@@ -267,14 +375,14 @@ func (s *UDPCPSServer) pumpDownlink(ctx context.Context, conn *net.UDPConn, sess
 			return
 		}
 		s.peerMu.RLock()
-		remote := s.peers[sess.ID]
+		peer := s.peers[sess.ID]
 		s.peerMu.RUnlock()
-		if remote == nil {
+		if peer.session != sess || peer.addr == nil {
 			continue
 		}
 		for _, wire := range batch {
 			wrapped := wrapUDPPacket(outerKey, udpTypeData, wire)
-			_, _ = conn.WriteToUDP(wrapped, remote)
+			_, _ = conn.WriteToUDP(wrapped, peer.addr)
 		}
 	}
 }
@@ -355,6 +463,7 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 	if pErr != nil {
 		pol = shaper.DefaultAntiTSPU()
 	}
+	routeKey := udpRouteKey(keys)
 	sess, err := session.NewSession(sid, keys, true, pol)
 	if err != nil {
 		_ = conn.Close()
@@ -363,18 +472,17 @@ func (c *UDPCPSClient) HandshakeAndRun(ctx context.Context) (*session.Session, *
 
 	go func() {
 		defer conn.Close()
+		var pktCounter uint64
 		for {
 			batch, bErr := sess.PopOutboundBatch(ctx, 1200, 100*time.Millisecond)
 			if bErr != nil {
 				return
 			}
 			for _, wire := range batch {
-				route, rErr := mcrypto.MaskUDPSessionRoute(outerKey, sess.ID)
-				if rErr != nil {
-					continue
-				}
-				combined := make([]byte, 0, len(route)+len(wire))
-				combined = append(combined, route[:]...)
+				cid := udpCID(routeKey, pktCounter/udpCIDPktsPerEpoch)
+				pktCounter++
+				combined := make([]byte, 0, len(cid)+len(wire))
+				combined = append(combined, cid[:]...)
 				combined = append(combined, wire...)
 				_, _ = conn.Write(wrapUDPPacket(outerKey, udpTypeData, combined))
 			}

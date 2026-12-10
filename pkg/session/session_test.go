@@ -134,3 +134,118 @@ func TestSCLContinuityUnderReorderingPacketLossAndMorphUpdate(t *testing.T) {
 	cancel()
 	wg.Wait()
 }
+
+func TestReceiverCreditStopsWriterUntilRead(t *testing.T) {
+	id, err := mcrypto.GenerateServerIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sid [mcrypto.SessionIDSize]byte
+	init, state, err := mcrypto.ClientStartHandshake(id.PublicBundle(), sid, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept, keys, sid, _, err := mcrypto.ServerProcessHandshake(id, init, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKeys, _, err := mcrypto.ClientFinishHandshake(state, accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewSession(sid, clientKeys, true, shaper.MorphPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := NewSession(sid, keys, false, shaper.MorphPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	defer stop()
+	var wg sync.WaitGroup
+	pump := func(src, dst *Session) {
+		defer wg.Done()
+		for {
+			batch, err := src.PopOutboundBatch(ctx, 8192, 20*time.Millisecond)
+			if err != nil {
+				return
+			}
+			for _, wire := range batch {
+				if err := dst.IngestWirePacket(wire); err != nil {
+					t.Errorf("valid packet: %v", err)
+					return
+				}
+			}
+		}
+	}
+	wg.Add(2)
+	go pump(client, server)
+	go pump(server, client)
+	defer func() { cancel(); wg.Wait() }()
+	reader, err := client.OpenStream(ctx, "192.0.2.1:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := server.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 3*streamReceiveWindow)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := writer.Write(payload)
+		writeDone <- err
+	}()
+
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		reader.readMu.Lock()
+		bytesReady := len(reader.readyBuf)
+		reader.readMu.Unlock()
+		if bytesReady >= streamReceiveWindow {
+			if bytesReady != streamReceiveWindow {
+				t.Fatalf("receiver exceeded window: %d bytes", bytesReady)
+			}
+			break
+		}
+		select {
+		case err := <-writeDone:
+			t.Fatalf("writer completed without receiver credit, err=%v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+		}
+	}
+	select {
+	case err := <-writeDone:
+		t.Fatalf("writer completed without a read, err=%v", err)
+	default:
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("credit update did not sustain download, err=%v", err)
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if retries := client.Stats().Retransmissions + server.Stats().Retransmissions; retries != 0 {
+		t.Fatalf("application backpressure forced retransmits: %d", retries)
+	}
+}

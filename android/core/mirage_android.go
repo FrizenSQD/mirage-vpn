@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/mirage-vpn/mirage/pkg/probe"
 	"github.com/mirage-vpn/mirage/pkg/proxy"
+	"github.com/mirage-vpn/mirage/pkg/routing"
 	"github.com/mirage-vpn/mirage/pkg/session"
 	"github.com/mirage-vpn/mirage/pkg/sharelink"
 )
@@ -68,14 +70,15 @@ func (w *ringLogWriter) Clear() {
 }
 
 type vpnEngine struct {
-	mu          sync.Mutex
-	running     bool
-	state       string
-	server      string
-	mode        string
-	profileName string
-	probeInfo   string
-	startedAt   time.Time
+	mu           sync.Mutex
+	running      bool
+	state        string
+	server       string
+	mode         string
+	profileName  string
+	probePending bool
+	generation   uint64
+	startedAt    time.Time
 
 	cancel   context.CancelFunc
 	cli      *proxy.Client
@@ -83,31 +86,52 @@ type vpnEngine struct {
 	dev      device.Device
 	netStack *stack.Stack
 
-	txBytes atomic.Uint64
-	rxBytes atomic.Uint64
-	active  atomic.Int64
+	traffic *tunnelTraffic
+	logs    *ringLogWriter
+}
 
+// A stopped TUN never updates the new TUN's counters or UDP associations.
+type tunnelTraffic struct {
+	txBytes  atomic.Uint64
+	rxBytes  atomic.Uint64
+	active   atomic.Int64
 	udpMu    sync.RWMutex
 	udpPeers map[string]adapter.UDPConn
-
-	logs *ringLogWriter
 }
 
 var engine = &vpnEngine{
-	state:    "disconnected",
-	udpPeers: make(map[string]adapter.UDPConn),
-	logs:     &ringLogWriter{},
+	state: "disconnected",
+	logs:  &ringLogWriter{},
 }
 
 type tunTransportHandler struct {
-	ctx context.Context
-	eng *vpnEngine
+	ctx     context.Context
+	traffic *tunnelTraffic
+	cli     *proxy.Client
 }
 
 func (e *vpnEngine) currentSession() *session.Session {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.sess
+}
+
+func (h *tunTransportHandler) openStream(ctx context.Context, dst string) (*session.Stream, *session.Session, error) {
+	sess, err := h.cli.WaitSession(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := sess.OpenStream(ctx, dst)
+	if !errors.Is(err, session.ErrSessionClosed) {
+		return st, sess, err
+	}
+	// The handshaking carrier may still be establishing the replacement.
+	sess, err = h.cli.WaitSession(ctx, sess)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err = sess.OpenStream(ctx, dst)
+	return st, sess, err
 }
 
 func isLocalOrPrivateIP(ipStr string) bool {
@@ -119,51 +143,57 @@ func isLocalOrPrivateIP(ipStr string) bool {
 	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified()
 }
 
+// isIPv6Dest reports native IPv6 destinations. The TUN captures ::/0 only to prevent leaks;
+// IPv6 flows are dropped (AAAA answers are suppressed) so apps fall back to IPv4 via MIRAGE.
+func isIPv6Dest(ipStr string) bool {
+	addr, err := netip.ParseAddr(ipStr)
+	return err == nil && addr.Unmap().Is6()
+}
+
 func (h *tunTransportHandler) HandleTCP(conn adapter.TCPConn) {
 	go func() {
 		defer conn.Close()
 		id := conn.ID()
 		dstIP := id.LocalAddress.String()
-		if isLocalOrPrivateIP(dstIP) {
+		if isLocalOrPrivateIP(dstIP) || isIPv6Dest(dstIP) {
 			return
 		}
 		dst := net.JoinHostPort(dstIP, strconv.Itoa(int(id.LocalPort)))
 
-		sess := h.eng.currentSession()
-		if sess == nil {
-			return
-		}
 		openCtx, cancel := context.WithTimeout(h.ctx, 12*time.Second)
-		st, err := sess.OpenStream(openCtx, dst)
+		st, sess, err := h.openStream(openCtx, dst)
 		cancel()
 		if err != nil {
-			// Transparent retry if automatic re-handshake swapped the session mid-dial (D1)!
-			if next := h.eng.currentSession(); next != nil && next != sess {
-				rCtx, rCancel := context.WithTimeout(h.ctx, 12*time.Second)
-				st, err = next.OpenStream(rCtx, dst)
-				rCancel()
-			}
-			if err != nil {
-				return
-			}
+			return
 		}
 		defer st.Close()
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			select {
+			case <-h.ctx.Done():
+			case <-sess.Closed():
+			case <-finished:
+				return
+			}
+			_ = conn.Close()
+		}()
 
-		h.eng.active.Add(1)
-		defer h.eng.active.Add(-1)
+		h.traffic.active.Add(1)
+		defer h.traffic.active.Add(-1)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			n, _ := io.Copy(st, conn)
-			h.eng.txBytes.Add(uint64(n))
+			h.traffic.txBytes.Add(uint64(n))
 			_ = st.CloseWrite()
 		}()
 		go func() {
 			defer wg.Done()
 			n, _ := io.Copy(conn, st)
-			h.eng.rxBytes.Add(uint64(n))
+			h.traffic.rxBytes.Add(uint64(n))
 			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
 			}
@@ -177,7 +207,7 @@ func (h *tunTransportHandler) HandleUDP(conn adapter.UDPConn) {
 		defer conn.Close()
 		id := conn.ID()
 		dstIP := id.LocalAddress.String()
-		if isLocalOrPrivateIP(dstIP) {
+		if isLocalOrPrivateIP(dstIP) || isIPv6Dest(dstIP) {
 			return
 		}
 		dstPort := id.LocalPort
@@ -196,15 +226,15 @@ func (h *tunTransportHandler) HandleUDP(conn adapter.UDPConn) {
 		}
 
 		// General UDP datagrams routed via MIRAGE SCL SendDatagram/OnDatagram.
-		h.eng.udpMu.Lock()
-		h.eng.udpPeers[dst] = conn
-		h.eng.udpMu.Unlock()
+		h.traffic.udpMu.Lock()
+		h.traffic.udpPeers[dst] = conn
+		h.traffic.udpMu.Unlock()
 		defer func() {
-			h.eng.udpMu.Lock()
-			if h.eng.udpPeers[dst] == conn {
-				delete(h.eng.udpPeers, dst)
+			h.traffic.udpMu.Lock()
+			if h.traffic.udpPeers[dst] == conn {
+				delete(h.traffic.udpPeers, dst)
 			}
-			h.eng.udpMu.Unlock()
+			h.traffic.udpMu.Unlock()
 		}()
 
 		buf := make([]byte, 4096)
@@ -214,12 +244,14 @@ func (h *tunTransportHandler) HandleUDP(conn adapter.UDPConn) {
 			if err != nil || n <= 0 {
 				return
 			}
-			h.eng.txBytes.Add(uint64(n))
-			sess := h.eng.currentSession()
-			if sess == nil {
-				return
+			h.traffic.txBytes.Add(uint64(n))
+			qCtx, cancel := context.WithTimeout(h.ctx, 6*time.Second)
+			sess, err := h.cli.WaitSession(qCtx, nil)
+			cancel()
+			if err != nil {
+				continue
 			}
-			if err := sess.SendDatagram(dst, buf[:n]); err != nil {
+			if err := sess.SendDatagram(dst, buf[:n]); err != nil && !errors.Is(err, session.ErrSessionClosed) {
 				return
 			}
 		}
@@ -235,79 +267,78 @@ func (h *tunTransportHandler) handleDNSOverTCP(conn adapter.UDPConn, dst string)
 			return
 		}
 		query := buf[:n]
-		h.eng.txBytes.Add(uint64(n))
+		h.traffic.txBytes.Add(uint64(n))
 
-		sess := h.eng.currentSession()
-		if sess == nil {
+		// IPv6 leak protection: answer AAAA locally with NODATA so apps only use IPv4 via MIRAGE.
+		if resp, ok := routing.SynthesizeEmptyAAAA(query); ok {
+			h.traffic.rxBytes.Add(uint64(len(resp)))
+			_, _ = conn.Write(resp)
 			continue
 		}
+
 		qCtx, cancel := context.WithTimeout(h.ctx, 6*time.Second)
-		st, err := sess.OpenStream(qCtx, dst)
+		resp, err := h.queryDNSOverTCP(qCtx, query, dst)
 		cancel()
-		if err != nil {
-			if next := h.eng.currentSession(); next != nil && next != sess {
-				rCtx, rCancel := context.WithTimeout(h.ctx, 6*time.Second)
-				st, err = next.OpenStream(rCtx, dst)
-				rCancel()
-			}
-			if err != nil {
-				continue
-			}
+		if err == nil {
+			h.traffic.rxBytes.Add(uint64(len(resp)))
+			_, _ = conn.Write(resp)
 		}
-
-		var lenHdr [2]byte
-		binary.BigEndian.PutUint16(lenHdr[:], uint16(len(query)))
-		_, wErr1 := st.Write(lenHdr[:])
-		_, wErr2 := st.Write(query)
-		if wErr1 != nil || wErr2 != nil {
-			_ = st.Close()
-			continue
-		}
-
-		var respLenHdr [2]byte
-		if _, err := io.ReadFull(st, respLenHdr[:]); err != nil {
-			_ = st.Close()
-			continue
-		}
-		rLen := int(binary.BigEndian.Uint16(respLenHdr[:]))
-		if rLen == 0 || rLen > 4096 {
-			_ = st.Close()
-			continue
-		}
-		resp := make([]byte, rLen)
-		if _, err := io.ReadFull(st, resp); err != nil {
-			_ = st.Close()
-			continue
-		}
-		_ = st.Close()
-
-		h.eng.rxBytes.Add(uint64(len(resp)))
-		_, _ = conn.Write(resp)
 	}
 }
 
-func stopEngineLocked() {
+func (h *tunTransportHandler) queryDNSOverTCP(ctx context.Context, query []byte, dst string) ([]byte, error) {
+	st, _, err := h.openStream(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	stop := context.AfterFunc(ctx, func() { _ = st.Close() })
+	defer stop()
+
+	var header [2]byte
+	binary.BigEndian.PutUint16(header[:], uint16(len(query)))
+	if _, err := st.Write(header[:]); err != nil {
+		return nil, err
+	}
+	if _, err := st.Write(query); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(st, header[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(header[:]))
+	if n == 0 || n > 4096 {
+		return nil, fmt.Errorf("invalid DNS response size %d", n)
+	}
+	resp := make([]byte, n)
+	_, err = io.ReadFull(st, resp)
+	return resp, err
+}
+
+// detachEngineLocked invalidates callbacks immediately and returns cleanup that
+// may block while the netstack drains. Never wait for it with engine.mu held.
+func detachEngineLocked() func() {
+	engine.generation++
 	if engine.cancel != nil {
 		engine.cancel()
-		engine.cancel = nil
 	}
-	if engine.netStack != nil {
-		engine.netStack.Close()
-		engine.netStack.Wait()
-		engine.netStack = nil
-	}
-	if engine.dev != nil {
-		engine.dev.Close()
-		engine.dev = nil
-	}
-	if engine.sess != nil {
-		_ = engine.sess.SendSessionClose()
-		_ = engine.sess.Close()
-		engine.sess = nil
-	}
-	engine.cli = nil
+	netStack, dev, sess := engine.netStack, engine.dev, engine.sess
+	engine.cancel, engine.netStack, engine.dev, engine.sess, engine.cli = nil, nil, nil, nil, nil
 	engine.running = false
+	engine.probePending = false
 	engine.state = "disconnected"
+	return func() {
+		if sess != nil {
+			_ = sess.Close()
+		}
+		if netStack != nil {
+			netStack.Close()
+			netStack.Wait()
+		}
+		if dev != nil {
+			dev.Close()
+		}
+	}
 }
 
 //export MirageGoStart
@@ -345,26 +376,43 @@ func MirageGoStart(tunFd C.int, linkCStr *C.char, modeOverrideCStr *C.char) *C.c
 	}
 
 	engine.mu.Lock()
-	stopEngineLocked()
+	cleanup := detachEngineLocked()
+	gen := engine.generation
+	ctx, cancel := context.WithCancel(context.Background())
+	engine.cancel = cancel
 	engine.logs.Clear()
-	engine.txBytes.Store(0)
-	engine.rxBytes.Store(0)
-	engine.active.Store(0)
+	traffic := &tunnelTraffic{udpPeers: make(map[string]adapter.UDPConn)}
+	engine.traffic = traffic
 	engine.state = "connecting"
 	engine.server = cfg.ServerAddr
 	engine.mode = cfg.CarrierMode
 	engine.profileName = name
-	engine.probeInfo = ""
+	engine.probePending = cfg.AutoProbeThreshold && (cfg.CarrierMode == "tls-mimic" || cfg.CarrierMode == "sub16k-http" || cfg.CarrierMode == "auto" || cfg.CarrierMode == "")
 	engine.mu.Unlock()
+	cleanup()
+
+	started := false
+	defer func() {
+		if started {
+			return
+		}
+		engine.mu.Lock()
+		var cleanup func()
+		if engine.generation == gen {
+			cleanup = detachEngineLocked()
+			engine.state = "error"
+		}
+		engine.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 
 	logger := log.New(engine.logs, "", log.Ltime)
 	logger.Printf("Connecting to %s (%s, SNI=%s)...", cfg.ServerAddr, cfg.CarrierMode, cfg.DecoyHost)
 
 	cli, err := proxy.NewClient(cfg, logger)
 	if err != nil {
-		engine.mu.Lock()
-		engine.state = "error"
-		engine.mu.Unlock()
 		return C.CString("Ошибка инициализации клиента: " + err.Error())
 	}
 	// Fast mobile-tuned probe config so background probe finishes cleanly in ~1-3s!
@@ -378,35 +426,37 @@ func MirageGoStart(tunFd C.int, linkCStr *C.char, modeOverrideCStr *C.char) *C.c
 		MaxTrialTime:   5 * time.Second,
 	}
 
-	onUDPDatagram := func(target string, payload []byte) {
-		engine.udpMu.RLock()
-		c := engine.udpPeers[target]
-		engine.udpMu.RUnlock()
-		if c != nil {
-			engine.rxBytes.Add(uint64(len(payload)))
-			_, _ = c.Write(payload)
-		}
-	}
-
 	// D1: Hot-swap Android TUN session transparently upon idle TTL expiry or server restart!
 	cli.OnSessionChanged = func(newSess *session.Session) {
 		if newSess == nil {
 			return
 		}
-		newSess.SetOnDatagram(onUDPDatagram)
+		newSess.SetOnDatagram(func(target string, payload []byte) {
+			engine.mu.Lock()
+			if engine.generation != gen || engine.sess != newSess {
+				engine.mu.Unlock()
+				return
+			}
+			traffic.udpMu.RLock()
+			c := traffic.udpPeers[target]
+			traffic.udpMu.RUnlock()
+			engine.mu.Unlock()
+			if c != nil {
+				traffic.rxBytes.Add(uint64(len(payload)))
+				_, _ = c.Write(payload)
+			}
+		})
 		engine.mu.Lock()
-		engine.sess = newSess
+		if engine.generation == gen && ctx.Err() == nil {
+			engine.sess = newSess
+		}
 		engine.mu.Unlock()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	sess, err := cli.Connect(ctx)
 	if err != nil {
 		cancel()
 		logger.Printf("Connect failed: %v", err)
-		engine.mu.Lock()
-		engine.state = "error"
-		engine.mu.Unlock()
 		return C.CString("Не удалось подключиться: " + err.Error())
 	}
 
@@ -426,9 +476,7 @@ func MirageGoStart(tunFd C.int, linkCStr *C.char, modeOverrideCStr *C.char) *C.c
 		return C.CString("Ошибка открытия TUN: " + err.Error())
 	}
 
-	sess.SetOnDatagram(onUDPDatagram)
-
-	handler := &tunTransportHandler{ctx: ctx, eng: engine}
+	handler := &tunTransportHandler{ctx: ctx, traffic: traffic, cli: cli}
 	netStack, err := core.CreateStack(&core.Config{
 		LinkEndpoint:     dev,
 		TransportHandler: handler,
@@ -440,20 +488,23 @@ func MirageGoStart(tunFd C.int, linkCStr *C.char, modeOverrideCStr *C.char) *C.c
 		return C.CString("Ошибка L3 netstack: " + err.Error())
 	}
 
-	probeSummary := ""
-	if cli.LastProbe.ProbesExecuted > 0 {
-		probeSummary = cli.LastProbe.Summary()
-	}
-
 	engine.mu.Lock()
+	if engine.generation != gen || ctx.Err() != nil {
+		engine.mu.Unlock()
+		cancel()
+		_ = sess.Close()
+		netStack.Close()
+		netStack.Wait()
+		dev.Close()
+		return C.CString("Запуск VPN отменён")
+	}
+	started = true
 	engine.running = true
 	engine.state = "connected"
 	engine.cancel = cancel
 	engine.cli = cli
-	engine.sess = sess
 	engine.dev = dev
 	engine.netStack = netStack
-	engine.probeInfo = probeSummary
 	engine.startedAt = time.Now()
 	engine.mu.Unlock()
 
@@ -464,8 +515,9 @@ func MirageGoStart(tunFd C.int, linkCStr *C.char, modeOverrideCStr *C.char) *C.c
 //export MirageGoStop
 func MirageGoStop() {
 	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	stopEngineLocked()
+	cleanup := detachEngineLocked()
+	engine.mu.Unlock()
+	cleanup()
 }
 
 //export MirageGoGetStatus
@@ -475,16 +527,39 @@ func MirageGoGetStatus() *C.char {
 	if engine.running && !engine.startedAt.IsZero() {
 		uptimeSec = int64(time.Since(engine.startedAt).Seconds())
 	}
+	state := engine.state
+	if engine.running && engine.sess != nil {
+		select {
+		case <-engine.sess.Closed():
+			state = "reconnecting"
+		default:
+		}
+	}
+	probeInfo := ""
+	if engine.probePending {
+		probeInfo = "Калибровка…"
+	}
+	if engine.cli != nil {
+		probeResult := engine.cli.ProbeSnapshot()
+		if probeResult.ProbesExecuted > 0 {
+			probeInfo = probeResult.Summary()
+		}
+	}
+	var tx, rx uint64
+	var active int64
+	if traffic := engine.traffic; traffic != nil {
+		tx, rx, active = traffic.txBytes.Load(), traffic.rxBytes.Load(), traffic.active.Load()
+	}
 	dto := map[string]any{
 		"connected":    engine.running,
-		"state":        engine.state,
+		"state":        state,
 		"server":       engine.server,
 		"mode":         engine.mode,
 		"profile_name": engine.profileName,
-		"probe_info":   engine.probeInfo,
-		"tx_bytes":     engine.txBytes.Load(),
-		"rx_bytes":     engine.rxBytes.Load(),
-		"active_conns": engine.active.Load(),
+		"probe_info":   probeInfo,
+		"tx_bytes":     tx,
+		"rx_bytes":     rx,
+		"active_conns": active,
 		"uptime_sec":   uptimeSec,
 		"logs":         engine.logs.Snapshot(),
 	}
@@ -515,7 +590,9 @@ type streamNetConn struct {
 	*session.Stream
 }
 
-func (s *streamNetConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(10, 19, 0, 2), Port: 0} }
+func (s *streamNetConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(10, 19, 0, 2), Port: 0}
+}
 func (s *streamNetConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 0} }
 func (s *streamNetConn) SetDeadline(t time.Time) error      { return nil }
 func (s *streamNetConn) SetReadDeadline(t time.Time) error  { return nil }

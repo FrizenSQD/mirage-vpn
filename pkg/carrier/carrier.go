@@ -130,13 +130,10 @@ func (st *SessionStore) VerifyStealthAccess(carrierTag string, token []byte, now
 
 // PutForUser stores a session, binds it to the authenticated UserID, and notifies server hooks.
 // authenticatedUser=true ONLY in multi-user mode (preventing single-user reconnect quorum bypass!).
-func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]byte, hasUser bool, clientMeta []byte) {
-	if hasUser {
-		st.mu.Lock()
-		st.sessionUser[s.ID] = uid
-		st.mu.Unlock()
+func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]byte, hasUser bool, clientMeta []byte) bool {
+	if !st.put(s, uid, hasUser) {
+		return false
 	}
-	st.Put(s)
 	if st.OnNewSessionWithMeta != nil {
 		reporterID := ""
 		if hasUser {
@@ -144,17 +141,27 @@ func (st *SessionStore) PutForUser(s *session.Session, uid [mcrypto.UserIDSize]b
 		}
 		go st.OnNewSessionWithMeta(s, clientMeta, reporterID, hasUser)
 	}
+	return true
 }
 
-// OwnsSession verifies that in multi-user mode, the session belongs to uid and uid is not revoked.
-func (st *SessionStore) OwnsSession(sid [mcrypto.SessionIDSize]byte, auth AuthVerdict) bool {
-	if !auth.HasUser {
-		return true
-	}
+// sessionForAccess obtains the session and its ownership in one transaction.
+// A successful lookup cannot combine a stale session pointer with a new owner.
+func (st *SessionStore) sessionForAccess(sid [mcrypto.SessionIDSize]byte, auth AuthVerdict) (*session.Session, bool) {
 	st.mu.RLock()
-	owner, ok := st.sessionUser[sid]
-	st.mu.RUnlock()
-	return ok && owner == auth.UserID
+	defer st.mu.RUnlock()
+	sess := st.byID[sid]
+	owner, hasOwner := st.sessionUser[sid]
+	denied := !auth.Allowed || (sess != nil && (hasOwner != auth.HasUser || (hasOwner && owner != auth.UserID)))
+	if denied {
+		return nil, true
+	}
+	return sess, false
+}
+
+// OwnsSession verifies the authenticated owner of an existing session.
+func (st *SessionStore) OwnsSession(sid [mcrypto.SessionIDSize]byte, auth AuthVerdict) bool {
+	sess, denied := st.sessionForAccess(sid, auth)
+	return sess != nil && !denied
 }
 
 // RevokeUser revokes the user in UserRegistry and immediately terminates all their active sessions.
@@ -225,6 +232,7 @@ func (st *SessionStore) EvictExpired(now time.Time) int {
 		if now.Sub(s.LastActivity()) > st.IdleTimeout {
 			expired = append(expired, s)
 			delete(st.byID, id)
+			delete(st.sessionUser, id)
 		}
 	}
 	st.mu.Unlock()
@@ -252,12 +260,41 @@ func (st *SessionStore) Get(sid [mcrypto.SessionIDSize]byte) *session.Session {
 }
 
 func (st *SessionStore) Put(s *session.Session) {
-	s.SetOnSessionClose(func() {
-		st.Delete(s.ID)
-	})
+	st.put(s, [mcrypto.UserIDSize]byte{}, false)
+}
+
+func (st *SessionStore) put(s *session.Session, uid [mcrypto.UserIDSize]byte, hasUser bool) bool {
+	s.SetOnSessionClose(func() { st.deleteIfCurrent(s) })
 
 	var victim *session.Session
 	st.mu.Lock()
+	select {
+	case <-st.stopCh:
+		st.mu.Unlock()
+		_ = s.Close()
+		return false
+	default:
+	}
+	if current := st.byID[s.ID]; current != nil {
+		st.mu.Unlock()
+		if current != s {
+			_ = s.Close()
+		}
+		return false
+	}
+	if hasUser {
+		if st.Users == nil {
+			st.mu.Unlock()
+			_ = s.Close()
+			return false
+		}
+		rec, ok := st.Users.Get(uid)
+		if !ok || rec.Revoked {
+			st.mu.Unlock()
+			_ = s.Close()
+			return false
+		}
+	}
 	if len(st.byID) >= st.MaxSessions {
 		// Evict least-recently-active session to enforce strict memory ceiling.
 		var oldestID [mcrypto.SessionIDSize]byte
@@ -274,7 +311,11 @@ func (st *SessionStore) Put(s *session.Session) {
 		}
 		if !first {
 			delete(st.byID, oldestID)
+			delete(st.sessionUser, oldestID)
 		}
+	}
+	if hasUser {
+		st.sessionUser[s.ID] = uid
 	}
 	st.byID[s.ID] = s
 	st.mu.Unlock()
@@ -286,6 +327,17 @@ func (st *SessionStore) Put(s *session.Session) {
 	if st.OnNewSession != nil {
 		go st.OnNewSession(s)
 	}
+	return true
+}
+
+func (st *SessionStore) deleteIfCurrent(s *session.Session) {
+	st.mu.Lock()
+	if st.byID[s.ID] == s {
+		delete(st.byID, s.ID)
+		delete(st.sessionUser, s.ID)
+	}
+	st.mu.Unlock()
+	_ = s.Close()
 }
 
 func (st *SessionStore) Delete(sid [mcrypto.SessionIDSize]byte) {
@@ -293,6 +345,7 @@ func (st *SessionStore) Delete(sid [mcrypto.SessionIDSize]byte) {
 	s, ok := st.byID[sid]
 	if ok {
 		delete(st.byID, sid)
+		delete(st.sessionUser, sid)
 	}
 	st.mu.Unlock()
 	if ok && s != nil {
@@ -310,6 +363,7 @@ func (st *SessionStore) CloseAll() {
 		all = append(all, s)
 		delete(st.byID, id)
 	}
+	clear(st.sessionUser)
 	st.mu.Unlock()
 	for _, s := range all {
 		_ = s.Close()
@@ -382,6 +436,7 @@ func SilentMirror(clientConn net.Conn, alreadyRead []byte, parsedReq *http.Reque
 		upstream, err := net.DialTimeout("tcp", decoyAddr, 4*time.Second)
 		if err == nil {
 			defer upstream.Close()
+			_ = upstream.SetDeadline(time.Now().Add(20 * time.Second))
 			if len(alreadyRead) > 0 {
 				if _, err := upstream.Write(alreadyRead); err != nil {
 					return
@@ -415,22 +470,22 @@ func SilentMirror(clientConn net.Conn, alreadyRead []byte, parsedReq *http.Reque
 	case parsedReq == nil:
 		// Raw garbage / malformed HTTP request -> genuine nginx 400 Bad Request!
 		statusLine = "HTTP/1.1 400 Bad Request"
-		body = "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+		body = nginxErrorPage("400 Bad Request")
 	case parsedReq.Method != http.MethodGet && parsedReq.Method != http.MethodHead:
 		// Static nginx rejects POST/PUT/etc. identically regardless of cookies -> eliminates forged-cookie oracle!
 		statusLine = "HTTP/1.1 405 Not Allowed"
-		body = "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+		body = nginxErrorPage("405 Not Allowed")
 	case parsedReq.URL != nil && (parsedReq.URL.Path == "/" || parsedReq.URL.Path == "/index.html"):
 		statusLine = "HTTP/1.1 200 OK"
 		body = "<!DOCTYPE html>\n<html>\n<head><title>Welcome to nginx!</title></head>\n<body>\n<h1>Welcome to nginx!</h1>\n<p>If you see this page, the nginx web server is successfully installed and working.</p>\n</body>\n</html>\n"
 	default:
 		statusLine = "HTTP/1.1 404 Not Found"
-		body = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n"
+		body = nginxErrorPage("404 Not Found")
 	}
 
 	resp := fmt.Sprintf(
-		"%s\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		statusLine, dateHdr, len(body),
+		"%s\r\nServer: %s\r\nDate: %s\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		statusLine, ServerBanner(), dateHdr, len(body),
 	)
 	_, _ = clientConn.Write([]byte(resp))
 	if parsedReq == nil || parsedReq.Method != http.MethodHead {

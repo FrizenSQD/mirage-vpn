@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: vet + race tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -count=1 -race -timeout 300s ./...
+
+  fuzz:
+    name: fuzz smoke (30s each)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./pkg/sharelink, fn: FuzzDecode }
+          - { pkg: ./pkg/proxy, fn: FuzzParseSOCKS5UDPPacket }
+          - { pkg: ./pkg/carrier, fn: FuzzUnwrapUDPPacket }
+          - { pkg: ./pkg/routing, fn: FuzzSynthesizeEmptyAAAA }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: fuzz ${{ matrix.target.fn }}
+        run: go test -run '^$' -fuzz '^${{ matrix.target.fn }}$' -fuzztime 30s ${{ matrix.target.pkg }}
+
+  android-core:
+    name: android core cross-compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: android/core/go.mod
+          check-latest: true
+      - name: build libmirage.so (android/arm64 via preinstalled NDK, 16KB pages)
+        working-directory: android/core
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "1"
+          CGO_LDFLAGS: -Wl,-z,max-page-size=16384
+        run: |
+          export CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          go vet ./...
+          go build -buildmode=c-shared -trimpath -o /tmp/libmirage.so .
+          ls -l /tmp/libmirage.so

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -71,11 +72,12 @@ type Client struct {
 
 	ReconnectCount atomic.Uint64
 
-	sessMu      sync.RWMutex
-	curSession  *session.Session
-	localProxy  *LocalProxy
-	probeMu     sync.RWMutex
-	reconnectMu sync.Mutex
+	sessMu         sync.RWMutex
+	curSession     *session.Session
+	localProxy     *LocalProxy
+	sessionChanged chan struct{}
+	probeMu        sync.RWMutex
+	reconnectMu    sync.Mutex
 }
 
 func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
@@ -96,10 +98,11 @@ func NewClient(cfg ClientConfig, logger *log.Logger) (*Client, error) {
 		logger.Printf("[mirage-client] AutoCircular switch: %s -> %s (%s)", oldS.Name, newS.Name, reason)
 	})
 	return &Client{
-		Config:   cfg,
-		Pub:      pub,
-		Circular: ac,
-		Logger:   logger,
+		Config:         cfg,
+		Pub:            pub,
+		Circular:       ac,
+		Logger:         logger,
+		sessionChanged: make(chan struct{}),
 	}, nil
 }
 
@@ -110,10 +113,38 @@ func (c *Client) CurrentSession() *session.Session {
 	return c.curSession
 }
 
+// WaitSession waits for a live session, optionally excluding the one just lost.
+func (c *Client) WaitSession(ctx context.Context, previous *session.Session) (*session.Session, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.sessMu.RLock()
+		current, changed := c.curSession, c.sessionChanged
+		c.sessMu.RUnlock()
+		if current != nil && current != previous {
+			select {
+			case <-current.Closed():
+			default:
+				return current, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
 func (c *Client) setSession(s *session.Session) {
 	c.sessMu.Lock()
 	c.curSession = s
 	c.Session = s
+	if c.sessionChanged != nil {
+		close(c.sessionChanged)
+	}
+	c.sessionChanged = make(chan struct{})
 	lp := c.localProxy
 	cb := c.OnSessionChanged
 	c.sessMu.Unlock()
@@ -142,7 +173,8 @@ func (c *Client) setLastProbe(res probe.ThresholdResult) {
 	c.probeMu.Unlock()
 }
 
-func (c *Client) getLastProbe() probe.ThresholdResult {
+// ProbeSnapshot returns the latest completed calibration, including background results.
+func (c *Client) ProbeSnapshot() probe.ThresholdResult {
 	c.probeMu.RLock()
 	defer c.probeMu.RUnlock()
 	return c.LastProbe
@@ -214,7 +246,7 @@ func (c *Client) wireSessionHooks(
 					dFail := failCnt - lastFail
 					lastTotal, lastOK, lastFail = total, okCnt, failCnt
 
-					pr := c.getLastProbe()
+					pr := c.ProbeSnapshot()
 					rep := telemetry.ASNReport{
 						ASN:               c.Config.ClientASN,
 						StrategyName:      stratName,
@@ -260,24 +292,38 @@ func (c *Client) handleSessionExpired(
 		}
 		newSess, err := rehandshakeFn(ctx)
 		if err == nil && newSess != nil {
+			if ctx.Err() != nil {
+				_ = newSess.Close()
+				return
+			}
+			c.wireSessionHooks(ctx, newSess, stratName, onMigrateApply, metricsFn)
 			c.setSession(newSess)
 			cnt := c.ReconnectCount.Add(1)
 			c.Logger.Printf("[mirage-client] session transparently re-established (id=%x, reconnects=%d)", newSess.ID[:4], cnt)
-			c.wireSessionHooks(ctx, newSess, stratName, onMigrateApply, metricsFn)
 			go runWorkersFn(ctx, newSess)
 			return
 		}
-		c.Logger.Printf("[mirage-client] re-handshake failed (%v), retrying in %v...", err, backoff)
+		wait := jitterBackoff(backoff)
+		c.Logger.Printf("[mirage-client] re-handshake failed (%v), retrying in %v...", err, wait.Round(time.Millisecond))
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		backoff *= 2
 		if backoff > 3*time.Second {
 			backoff = 3 * time.Second
 		}
 	}
+}
+
+// jitterBackoff spreads retries uniformly over [d/2, 3d/2) so that after a server restart
+// all clients do not retry the PQ handshake in lock-step (thundering herd).
+func jitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return d/2 + time.Duration(mrand.Int64N(int64(d)))
 }
 
 // Connect establishes the Post-Quantum session, runs optional live/background binary calibration, and starts workers.
@@ -394,6 +440,9 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 		if c.Config.AutoProbeThreshold && c.Config.BackgroundProbe {
 			go func() {
 				pr := cli.CalibrateThreshold(ctx)
+				if ctx.Err() != nil {
+					return
+				}
 				c.setLastProbe(pr)
 				c.Logger.Printf("[mirage-client] background threshold probe: %s", pr.Summary())
 			}()
@@ -523,6 +572,9 @@ func (c *Client) Connect(ctx context.Context) (*session.Session, error) {
 		if c.Config.AutoProbeThreshold && c.Config.BackgroundProbe {
 			go func() {
 				pr := httpCli.CalibrateThreshold(ctx)
+				if ctx.Err() != nil {
+					return
+				}
 				c.setLastProbe(pr)
 				c.Logger.Printf("[mirage-client] background threshold probe: %s", pr.Summary())
 			}()

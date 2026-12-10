@@ -118,10 +118,8 @@ func NewSub16KHTTPServer(store *SessionStore, decoyAddr string) *Sub16KHTTPServe
 }
 
 func (s *Sub16KHTTPServer) Serve(ctx context.Context, ln net.Listener) error {
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -150,10 +148,20 @@ func (t *teeReader) Read(p []byte) (int, error) {
 }
 
 func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	var captured bytes.Buffer
 	tr := &teeReader{r: conn, buf: &captured}
 	br := bufio.NewReaderSize(tr, 4096)
 	authedConn := false
+	mirror := func(req *http.Request) {
+		// Once authenticated, never forward bytes from a previous request
+		// to the decoy on a later authorization or parsing failure.
+		if !authedConn && ctx.Err() == nil {
+			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+		}
+	}
 
 	for {
 		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
@@ -165,7 +173,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				if s.Sentinel != nil {
 					s.Sentinel.RecordProbe(conn.RemoteAddr().String(), sentinel.ProbeGarbage, time.Now())
 				}
-				SilentMirror(conn, captured.Bytes(), nil, s.DecoyAddr)
+				mirror(nil)
 				return
 			}
 			_ = conn.Close()
@@ -176,7 +184,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 		gidCookie, err2 := req.Cookie("_gid")
 		if err1 != nil || err2 != nil {
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+			mirror(req)
 			return
 		}
 
@@ -186,7 +194,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 			if s.Sentinel != nil {
 				s.Sentinel.RecordProbe(conn.RemoteAddr().String(), sentinel.ProbeForgedCookie, time.Now())
 			}
-			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+			mirror(req)
 			return
 		}
 		auth := s.Store.VerifyStealthAccess(s.CarrierTag, token, time.Now())
@@ -201,14 +209,14 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				}
 				s.Sentinel.RecordProbe(conn.RemoteAddr().String(), kind, time.Now())
 			}
-			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+			mirror(req)
 			return
 		}
 
 		maskedSID, reqType, entMode, maxDownWire, err := decodeGID(gidCookie.Value)
 		if err != nil {
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+			mirror(req)
 			return
 		}
 
@@ -216,15 +224,13 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 		if reqType == 'b' {
 			maxBodyRead = 262144 // Allow up to 256KB for active binary threshold calibration probes!
 		}
-		body, err := io.ReadAll(io.LimitReader(req.Body, maxBodyRead))
-		_ = req.Body.Close()
-		if err != nil {
+		body, err := io.ReadAll(io.LimitReader(req.Body, maxBodyRead+1))
+		if err != nil || int64(len(body)) > maxBodyRead {
 			_ = conn.Close()
 			return
 		}
 
-		authedConn = true
-		tr.buf = nil
+		_ = req.Body.Close()
 		s.RequestsHandled.Add(1)
 
 		keepAlive := strings.EqualFold(req.Header.Get("Connection"), "keep-alive")
@@ -264,14 +270,14 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 			initWire, decErr := hsCodec.Decode(entMode, body)
 			if decErr != nil {
 				s.ActiveProbesBlocked.Add(1)
-				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+				mirror(req)
 				return
 			}
 			polBytes, _ := s.Store.DefaultPolicy.Marshal()
 			acceptWire, keys, sid, clientMeta, hsErr := mcrypto.ServerProcessHandshakeWithAuth(s.Store.Identity, auth.AuthKey, initWire, polBytes)
 			if hsErr != nil {
 				s.ActiveProbesBlocked.Add(1)
-				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+				mirror(req)
 				return
 			}
 			sess, sErr := session.NewSession(sid, keys, false, s.Store.DefaultPolicy)
@@ -279,7 +285,10 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				_ = conn.Close()
 				return
 			}
-			s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta)
+			sess.UsePullTransport()
+			if !s.Store.PutForUser(sess, auth.UserID, auth.HasUser, clientMeta) {
+				return
+			}
 
 			respBody := hsCodec.Encode(entMode, acceptWire)
 			s.writeHTTP200(conn, respBody, false, false, 0)
@@ -288,7 +297,12 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 
 		case 'd', 'u', 'p':
 			sid := MaskSessionID(auth.AuthKey, token, maskedSID)
-			sess := s.Store.Get(sid)
+			sess, denied := s.Store.sessionForAccess(sid, auth)
+			if denied {
+				s.ActiveProbesBlocked.Add(1)
+				mirror(req)
+				return
+			}
 			if sess == nil {
 				// SECURITY (D1): auth.Allowed is ALREADY cryptographically verified above!
 				// Unauthenticated probes NEVER reach this line (they hit SilentMirror).
@@ -301,11 +315,9 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 				}
 				continue
 			}
-			if !s.Store.OwnsSession(sid, auth) {
-				s.ActiveProbesBlocked.Add(1)
-				SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
-				return
-			}
+			authedConn = true
+			tr.buf = nil
+			captured = bytes.Buffer{}
 			sess.Touch()
 
 			if len(body) > 0 {
@@ -361,7 +373,7 @@ func (s *Sub16KHTTPServer) handleConn(ctx context.Context, conn net.Conn) {
 
 		default:
 			s.ActiveProbesBlocked.Add(1)
-			SilentMirror(conn, captured.Bytes(), req, s.DecoyAddr)
+			mirror(req)
 			return
 		}
 	}
@@ -379,7 +391,8 @@ func (s *Sub16KHTTPServer) writeHTTP200(conn net.Conn, body []byte, hasMore bool
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	resp := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=%d\r\nETag: \"%s-%x\"\r\nConnection: %s\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nServer: %s\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=%d\r\nETag: \"%s-%x\"\r\nConnection: %s\r\n\r\n",
+		ServerBanner(),
 		time.Now().UTC().Format(http.TimeFormat),
 		len(body),
 		serverHoldMs,
@@ -402,7 +415,8 @@ func (s *Sub16KHTTPServer) writeHTTPReauth(conn net.Conn, keepAlive bool) {
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	resp := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=0\r\nETag: \"r-%x\"\r\nConnection: %s\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nServer: %s\r\nDate: %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nServer-Timing: app;dur=0\r\nETag: \"r-%x\"\r\nConnection: %s\r\n\r\n",
+		ServerBanner(),
 		time.Now().UTC().Format(http.TimeFormat),
 		len(body),
 		rnd,
@@ -437,15 +451,16 @@ type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
 //     OR strict Sub-16KB ephemeral rotation (Evade16KB=true, either pre-configured or auto-activated by AutoCircular on stall!)
 //   - Typed network error classification via desync.ClassifyNetError (no fragile string matching).
 type Sub16KHTTPClient struct {
-	addrMu           sync.RWMutex
-	ServerAddr       string
-	DecoyHost        string
-	Pub              *mcrypto.PublicBundle
-	TLSConfig        *tls.Config
-	CustomDial       DialFunc
-	CarrierTag       string
-	SplitPoints      []int
-	Circular         *desync.AutoCircular
+	addrMu            sync.RWMutex
+	probeMu           sync.RWMutex
+	ServerAddr        string
+	DecoyHost         string
+	Pub               *mcrypto.PublicBundle
+	TLSConfig         *tls.Config
+	CustomDial        DialFunc
+	CarrierTag        string
+	SplitPoints       []int
+	Circular          *desync.AutoCircular
 	Sampler           *shaper.CDNTrafficSampler
 	SafeUplinkBudget  int
 	MaxPacketsPerConn int // Rotate persistent TCP sockets after N estimated packets (2026 packet-count DPI defense; 0=off)
@@ -580,6 +595,11 @@ func (c *Sub16KHTTPClient) CalibrateThreshold(ctx context.Context) probe.Thresho
 	res := probe.DiscoverThresholds(ctx, cfg, func(pCtx context.Context, dir string, sizeBytes int) bool {
 		return c.runCalibrationTrial(pCtx, dir, sizeBytes, cfg.StallTimeout, cfg.MaxTrialTime)
 	})
+	if ctx.Err() != nil {
+		return res
+	}
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
 	if res.RecommendKeepAlive {
 		c.SetEvade16KB(false)
 		c.Sampler = shaper.NewCDNTrafficSampler(0)
@@ -698,9 +718,10 @@ func (c *Sub16KHTTPClient) runCalibrationTrial(ctx context.Context, dir string, 
 	if dir == "down" {
 		method = http.MethodGet
 	} else {
-		// On slow uplinks, kernel SO_SNDBUF can buffer tens of KB after Write() returns;
-		// the server cannot send HTTP 200 until that buffered POST body finishes draining.
-		uplinkDrain := stallTimeout * time.Duration(1+(sizeBytes+32767)/32768)
+		// A successful socket Write need not mean the bytes crossed the link:
+		// buffered upload data must drain before any response header can arrive.
+		// Scale that response wait with upload size, retaining the hard deadline.
+		uplinkDrain := stallTimeout * time.Duration(1+(sizeBytes+16383)/16384)
 		if uplinkDrain > maxTrialTime {
 			uplinkDrain = maxTrialTime
 		}
@@ -786,7 +807,11 @@ func (c *Sub16KHTTPClient) Handshake(ctx context.Context) (*session.Session, err
 	if c.Circular != nil {
 		pol = c.Circular.Current().Policy
 	}
-	return session.NewSession(sid, keys, true, pol)
+	sess, err := session.NewSession(sid, keys, true, pol)
+	if err == nil {
+		sess.UsePullTransport()
+	}
+	return sess, err
 }
 
 // Run pumps bidirectional SCL traffic across carriers until ctx or session closes.
@@ -794,12 +819,30 @@ func (c *Sub16KHTTPClient) Run(ctx context.Context, sess *session.Session, worke
 	if workers <= 0 {
 		workers = 4
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-sess.Closed():
+			cancel()
+		}
+	}()
+	var demand pullDemand
+	var expired sync.Once
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			c.workerLoop(ctx, sess, workerID)
+			c.workerLoop(ctx, sess, workerID, &demand, func() {
+				expired.Do(func() {
+					cancel()
+					if c.OnSessionExpired != nil {
+						go c.OnSessionExpired(sess)
+					}
+				})
+			})
 		}(i)
 	}
 	wg.Wait()
@@ -821,9 +864,8 @@ func (pc *persistentConn) close() {
 	}
 }
 
-func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session, workerID int) {
-	moreHint := false
-	idleBackoff := 200 * time.Millisecond
+func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session, workerID int, demand *pullDemand, expired func()) {
+	idleBackoff := time.Duration(0)
 	var keepConn *persistentConn
 	defer func() {
 		if keepConn != nil {
@@ -841,21 +883,14 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		}
 
 		// ZERO IDLE SPAM: When no streams are active and outbound queue is empty, sleep on event-driven wakeup!
-		if !sess.HasActiveStreams() && !sess.HasPendingOutbound() && !moreHint {
+		if !sess.HasActiveStreams() && !sess.HasPendingOutbound() {
 			if keepConn != nil {
 				keepConn.close()
 				keepConn = nil
 			}
-			// Worker 0 wakes only on real activity or rare 30s jittered check; other workers sleep indefinitely until activity.
-			waitWindow := 60 * time.Second
-			if workerID == 0 {
-				waitWindow = jitterDuration(30 * time.Second)
-			}
-			woke := sess.WaitActivity(ctx, waitWindow)
-			if !woke {
-				continue // Still completely idle -> open ZERO TCP connections!
-			}
-			idleBackoff = 150 * time.Millisecond
+			sess.WaitActivity(ctx, 30*time.Second)
+			idleBackoff = 0
+			continue
 		}
 
 		pol := sess.Policy()
@@ -863,12 +898,14 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		if !c.usesTLS() && entMode == entropy.ModeRaw {
 			entMode = entropy.ModeBalanced
 		}
-		evade := c.evade16KB.Load()
+		c.probeMu.RLock()
+		evade, sampler, safeUplink := c.evade16KB.Load(), c.Sampler, c.SafeUplinkBudget
+		c.probeMu.RUnlock()
 		var budget int
 		if evade {
-			if c.Sampler != nil {
+			if sampler != nil {
 				// Use multimodal CDN distribution clamped under the dynamically discovered ISP ceiling!
-				budget = c.Sampler.SampleBudget()
+				budget = sampler.SampleBudget()
 				if budget < 2200 {
 					budget = 2200
 				}
@@ -881,6 +918,9 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		} else {
 			budget = 32768
 		}
+		if packets := c.MaxPacketsPerConn; packets > 0 && packets < budget/1200 {
+			budget = packets * 1200
+		}
 		expFactor := entropyExpansionFactor(entMode)
 
 		usableWire := budget - httpHeaderEst
@@ -888,57 +928,35 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 			usableWire = 1400
 		}
 		maxUpWire := usableWire / 2
-		if c.SafeUplinkBudget > 0 && c.SafeUplinkBudget > usableWire {
-			// Asymmetric ISP (e.g. downlink capped, uplink unlimited): do not unnecessarily throttle uplink!
-			maxUpWire = c.SafeUplinkBudget - httpHeaderEst
-			if maxUpWire > 32768 {
-				maxUpWire = 32768
-			}
+		// A directional probe cannot distinguish a per-direction limit from
+		// one shared by the request and response. Respect the shared budget
+		// whenever a restrictive path is selected.
+		if !evade && safeUplink > usableWire {
+			maxUpWire = min(safeUplink-httpHeaderEst, 32768)
+		}
+		if c.MaxPacketsPerConn > 0 {
+			maxUpWire = min(maxUpWire, usableWire/2)
 		}
 		maxRawUp := int(float64(maxUpWire) / expFactor)
 		if maxRawUp < 400 {
 			maxRawUp = 400
 		}
 
-		waitOut := 12 * time.Millisecond
-		if workerID > 0 && !moreHint {
-			waitOut = 100 * time.Millisecond
-		}
+		waitOut := demand.wait(workerID, idleBackoff)
 		outBatch, err := sess.PopOutboundBatch(ctx, maxRawUp, waitOut)
 		if err != nil {
 			return
 		}
-		if len(outBatch) == 0 && !moreHint {
-			if workerID > 0 {
-				// Secondary workers never issue idle polls!
-				continue
-			}
-			if !sess.HasActiveStreams() {
-				continue
-			}
-			// Worker 0 with an active quiet stream: gentle exponential backoff with jitter (150ms -> 2.5s).
-			if sess.WaitActivity(ctx, jitterDuration(idleBackoff)) {
-				// Woken by fresh outbound data; loop immediately to pick it up.
-				if sess.HasPendingOutbound() {
-					idleBackoff = 150 * time.Millisecond
-					continue
-				}
-			}
-			if idleBackoff < 2500*time.Millisecond {
-				idleBackoff = idleBackoff * 2
-				if idleBackoff > 2500*time.Millisecond {
-					idleBackoff = 2500 * time.Millisecond
-				}
-			}
-		} else {
-			idleBackoff = 150 * time.Millisecond
+		busy := demand.active()
+		if len(outBatch) == 0 && (!sess.HasActiveStreams() || (workerID > 0 && !busy)) {
+			continue
 		}
 
 		var reqBody []byte
 		reqType := byte('d')
 		if len(outBatch) > 0 {
 			reqBody = sess.Codec().Encode(entMode, PackBatch(outBatch))
-		} else {
+		} else if !busy {
 			reqType = 'p'
 		}
 
@@ -946,7 +964,7 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		if maxDownWire < 600 {
 			maxDownWire = 600
 		}
-		if evade && c.Sampler == nil && maxDownWire > 11800 {
+		if evade && sampler == nil && maxDownWire > 11800 {
 			maxDownWire = 11800
 		}
 		if maxDownWire > 60000 {
@@ -978,9 +996,7 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 				keepConn.close()
 				keepConn = nil
 			}
-			if c.OnSessionExpired != nil {
-				go c.OnSessionExpired(sess)
-			}
+			expired()
 			return
 		}
 
@@ -1002,8 +1018,7 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 					sess.UpdatePolicy(st.Policy)
 				}
 			}
-			time.Sleep(40 * time.Millisecond)
-			moreHint = false
+			demand.pause(ctx)
 			continue
 		}
 
@@ -1020,7 +1035,8 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 		if c.Circular != nil {
 			c.Circular.ReportSuccess()
 		}
-		moreHint = hasMore
+		demand.observe(hasMore)
+		idleBackoff = nextPullBackoff(idleBackoff, hasMore || len(outBatch) > 0)
 
 		if len(respBody) > 0 && !bytes.HasPrefix(respBody, []byte(`{"status":`)) {
 			packed, decErr := sess.Codec().Decode(entMode, respBody)
@@ -1030,7 +1046,7 @@ func (c *Sub16KHTTPClient) workerLoop(ctx context.Context, sess *session.Session
 					for _, pkt := range pkts {
 						_ = sess.IngestWirePacket(pkt)
 					}
-					idleBackoff = 150 * time.Millisecond
+					idleBackoff = 0
 				}
 			}
 		}
@@ -1130,6 +1146,8 @@ func (c *Sub16KHTTPClient) doSingleRequestFull(
 		return nil, false, 0, 0, "", 0, err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, false)
@@ -1181,7 +1199,8 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 ) (respBody []byte, hasMore bool, sockBytes int, holdMs int64, nextPC *persistentConn, err error) {
 	newSocket := false
 	srvAddr, _ := c.currentEndpoint()
-	pktCapHit := c.MaxPacketsPerConn > 0 && pc != nil && pc.estPackets >= c.MaxPacketsPerConn
+	requestPackets := (httpHeaderEst+len(body)+1399)/1400 + (int(maxDownWire)+1399)/1400
+	pktCapHit := c.MaxPacketsPerConn > 0 && pc != nil && pc.estPackets+requestPackets > c.MaxPacketsPerConn
 	if pc == nil || pc.conn == nil || pc.addr != srvAddr || pc.totalBytes >= keepAliveCap || pktCapHit || time.Since(pc.openedAt) > 45*time.Second {
 		if pc != nil {
 			pc.close()
@@ -1200,7 +1219,10 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 	}
 
 	// 6s read deadline tolerates real mobile LTE jitter while still detecting 16KB blackhole stalls!
-	_ = pc.conn.SetDeadline(time.Now().Add(6000 * time.Millisecond))
+	conn := pc.conn
+	_ = conn.SetDeadline(time.Now().Add(6000 * time.Millisecond))
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 
 	method, rawReq, err := c.buildHTTPRequest(reqType, sid, entMode, maxDownWire, body, true)
 	if err != nil {
@@ -1239,6 +1261,11 @@ func (c *Sub16KHTTPClient) doKeepAliveRequest(
 		tot := pc.totalBytes
 		pc.close()
 		return rBody, false, tot, holdMs, nil, ErrSessionExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		tot := pc.totalBytes
+		pc.close()
+		return nil, false, tot, holdMs, nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 	if resp.Close {
 		tot := pc.totalBytes

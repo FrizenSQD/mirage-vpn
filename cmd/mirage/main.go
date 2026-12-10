@@ -29,7 +29,7 @@ import (
 
 const banner = `
 ╔══════════════════════════════════════════════════════════════════════════╗
-║   MIRAGE v4.0 — PQ Anti-TSPU VPN: Zero-PSK, Auto-Reauth & RU Split      ║
+║   MIRAGE v4.1 — PQ Anti-TSPU VPN: Zero-PSK, Auto-Reauth & RU Split      ║
 ║   X25519+ML-KEM-768 | HeaderProtect | Persistent Admin | L3 Android     ║
 ╚══════════════════════════════════════════════════════════════════════════╝`
 
